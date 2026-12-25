@@ -16,5 +16,6 @@ for v in ${VIEWERS:-tuned}; do
 	patch -s -p1 -d "$v" < "$here/$v.patch"
 done
 patch -s -p1 -d tuned < "$here/frame.patch"	# show the picture in bttf's window
+patch -s -p1 -d tuned < "$here/draw.patch"	# draw a new page at once after scrolling, too
 cp "$here/embedded.c" tuned/vncviewer/
 cp "$here/build-irix.sh" "$here/selftest.c" "$here/../../tests/speed/viewer/pcpu.c" "$here/../../tests/speed/viewer/win.sh" "$here/../../tests/speed/display/fps/fps.c" .
