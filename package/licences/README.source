@@ -6,6 +6,7 @@ dl/tightvnc.tar.bz2, and our changes to it in client/viewer/*.patch
 
 dl/jpeg.tar.gz
     libjpeg 6b, by the Independent JPEG Group. libjpeg.txt
+    client/viewer/jdswar.c has parts of it, changed.
 
 dl/zlib.tar.gz
     zlib 1.2.13. zlib.txt

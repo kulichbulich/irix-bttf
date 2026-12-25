@@ -17,5 +17,6 @@ for v in ${VIEWERS:-tuned}; do
 done
 patch -s -p1 -d tuned < "$here/frame.patch"	# show the picture in bttf's window
 patch -s -p1 -d tuned < "$here/draw.patch"	# draw a new page at once after scrolling, too
-cp "$here/embedded.c" tuned/vncviewer/
+patch -s -p1 -d tuned < "$here/jpeg.patch"	# decode video with jdswar.c
+cp "$here/embedded.c" tuned/vncviewer/; cp "$here/jdswar.c" dep/jpeg-6b/
 cp "$here/build-irix.sh" "$here/selftest.c" "$here/../../tests/speed/viewer/pcpu.c" "$here/../../tests/speed/viewer/win.sh" "$here/../../tests/speed/display/fps/fps.c" .
