@@ -110,7 +110,7 @@ class Conversation(unittest.TestCase):
             "wrong key": lambda n: self.message(n, body, b"x" * 32),
             "replayed": lambda n: self.message(b"0" * 32, body),
             "changed": lambda n: self.message(n, body).replace(b"800x600", b"900x600"),
-            "too long": lambda n: self.message(n, b"x" * 5000)[:80],
+            "too long": lambda n: self.message(n, b"x" * 40000)[:80],
             "endless line": lambda n: b"a" * 81,
             "web request": lambda n: b"GET / HTTP/1.0\r\n",
         }
@@ -167,6 +167,9 @@ class Prepare(unittest.TestCase):
                 raise subprocess.TimeoutExpired(command, 1)
             return subprocess.CompletedProcess(command, 0, stdout=b"")
 
+        listed = []
+        self.addCleanup(setattr, sl.sites, "write_list", sl.sites.write_list)
+        sl.sites.write_list = listed.append
         browser.ensure_running = lambda may_restart: None
         store, real = sl.store_password, sl.subprocess.run
         sl.store_password = lambda path, password: stored.append(password)
@@ -177,6 +180,7 @@ class Prepare(unittest.TestCase):
         finally:
             sl.store_password, sl.subprocess.run = store, real
         self.assertEqual(tried.count("apply-palette"), 2)
+        self.assertEqual(listed, [[], []])
         self.assertEqual(stored[1::2], [b"new", b"new"])
         self.assertNotIn(b"new", stored[::2])
 
@@ -233,6 +237,21 @@ class Restart(unittest.TestCase):
     def test_not_if_the_user_said_no(self):
         commands, stopped = self.started("a", "b", may_restart=False)
         self.assertEqual((len(commands), stopped), (1, 0))
+
+
+class Enforced(unittest.TestCase):
+    def test_patterns(self):
+        body = b"Size: 800x600\nEnforced: *.Example.com\nEnforced: not a site\nenforced: x.org\nEnforced: [::1]\n"
+        self.assertEqual(sl.parse_enforced(body), ["*.example.com", "[::1]"])
+
+    def test_only_the_open_window_changes_them(self):
+        listed = []
+        self.addCleanup(setattr, sl.sites, "write_list", sl.sites.write_list)
+        sl.sites.write_list = listed.append
+        browser = sl.Browser("unused", [])
+        browser.opened_by = "2"
+        self.assertEqual((browser.update("1", ["a.org"]), browser.update("2", ["b.org"])), (False, True))
+        self.assertEqual(listed, [["b.org"]])
 
 
 class Close(unittest.TestCase):

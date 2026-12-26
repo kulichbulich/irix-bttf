@@ -2,7 +2,7 @@
 # Opens the browser through the launcher, with a second container as the SGI.
 # usage: tests/client/launch.sh BUILD [PICTURES]
 # With NO_BUILD=1 it tests the image that IMAGE names, as it is.
-# BUILD is made by client/viewer/fetch.sh. Screenshots go to PICTURES. Needs Docker on Linux.
+# BUILD is made by client/viewer/layout.sh. Screenshots go to PICTURES. Needs Docker on Linux.
 set -eu
 build=$(cd "$1" && pwd); pictures=${2:-}; cd "$(dirname "$0")/../.."; root=$PWD
 [ -z "$pictures" ] || { mkdir -p "$pictures"; pictures=$(cd "$pictures" && pwd); }
@@ -86,16 +86,18 @@ shot two
 check "changes to the new colours" "$([ "0$(colour '#303048')" -gt 10000 ] && echo yes)" yes
 check "restarts the browser for the new scrollbars" "$([ -n "$old" ] && [ "$(browser_pid)" != "$old" ] && echo yes)" yes
 check "and no longer names BTTF, as the settings say" "$(named)" 0
-check "warned once about the network" "$(sgi grep -c unencrypted dialogs)" 1
+check "no warning about the network, as it is encrypted" "$(sgi sh -c 'cat dialogs 2>/dev/null | grep -c unencrypted' || true)" 0
 check "the first launcher ended quietly" "$(sgi tail -1 first.log)" "exit 0"
 
 echo "--- what it refuses"
 check "a wrong key" "$(sgi sh -c 'mkdir -p other; echo 00000000000000000000 | HOME=$PWD/other w/bttf -setup wl-browser >/dev/null; HOME=$PWD/other timeout 6 w/bttf 2>&1 | grep ^bttf')" \
 	"bttf: The server refused: The key or the message was not accepted."
-check "the viewer without the launcher" "$(sgi sh -c 'echo password | timeout 20 w/bttf-viewer -autopass wl-browser::5901 2>&1 | grep -c -i "authentication fail"' || true)" 1
+check "an ordinary VNC viewer" "$(sgi sh -c 'echo password | timeout 20 w/bttf-viewer -autopass wl-browser::5902 2>&1 | grep -c "Not a valid VNC server"' || true)" 1
+check "the picture without the encrypted connection" "$(sgi sh -c 'echo password | timeout 20 w/bttf-viewer -autopass wl-browser::5901 2>&1 | grep -c "Unable to connect"' || true)" 1
 check "the window is still there" "$(window)" "First page - Chromium 1024x768"
 
-check "the browser's user can't read the key" "$(docker exec -u browser wl-browser sh -c 'show-key; cat /var/lib/bttf-server/key /proc/[0-9]*/fd/0 2>/dev/null' < /dev/null | grep -c -F "$(cat "$t/key")" || true)" 0
+# A pipe never ends: watch-sites has one from Chromium.
+check "the browser's user can't read the key" "$(docker exec -u browser wl-browser sh -c 'show-key; cat /var/lib/bttf-server/key 2>/dev/null; for f in /proc/[0-9]*/fd/0; do [ -p $f ] || cat $f 2>/dev/null; done' < /dev/null | grep -c -F "$(cat "$t/key")" || true)" 0
 check "nothing runs as root but Docker's init" "$(docker exec -u browser wl-browser sh -c 'for p in /proc/[0-9]*; do [ "$(sed -n "s/^Uid:.\([0-9]*\).*/\1/p" $p/status 2>/dev/null)" != 0 ] || cat $p/comm; done')" docker-init
 # Real, effective, saved and file system ids, then the groups, capability sets and the lock against new rights.
 check "root can't be regained" "$(docker exec wl-browser sh -c 'for p in /proc/[0-9]*; do grep -q "serve-[c]lient" $p/cmdline && cat $p/status; done' \

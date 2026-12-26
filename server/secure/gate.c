@@ -1,0 +1,334 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026 littlejackal
+ *
+ * bttf-gate: the server's only open port, 5902. It lets in clients that have the key, over the encrypted
+ * connection of secure.c, and passes their data on to a program that listens inside the container only.
+ * The first byte that a client sends names it: "s" for its settings (serve-client), "v" for the picture (Xvnc).
+ *
+ * A client without the key can get it, once, while the file on descriptor 4 allows that. Only root can open it,
+ * so the browser can't. It holds one of these:
+ *     nothing      a new server. Its first client gets the key, or shows that it has it.
+ *     open         the user ran "pair"
+ *     paired       nobody gets the key
+ * The first two end after PAIR_MINUTES from the file's time, unless that is "unlimited". Somebody else on the
+ * network could be first. That is known and accepted: see docs/client.md.
+ *
+ * The key is on standard input. Each connection gets a process of its own, so one can't disturb another.
+ */
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include "secure.h"
+
+#define PORT 5902
+#define SETTINGS 5903
+#define PICTURE 5901
+#define PROTOCOL 3              /* 3: encrypted. The same number is in serve-client and in client/bttf-client.c. */
+#define START_SECONDS 10        /* for the whole start. An old SGI takes a while to calculate. */
+#define MOST 16                 /* connections at a time */
+#define PIECES 8                /* records to send at once */
+#define PAIRED 4                /* the descriptor of the file above */
+#define PAIR_MINUTES 10
+#define SAVE_SECONDS 20         /* for the client to save the key */
+
+static char peer[INET_ADDRSTRLEN];
+/* Its first byte is '1' while a site from the user's list is open: see watch-sites. "start" makes the file. */
+static const volatile char *must_encrypt;
+
+static void quit(const char *why)
+{
+    if (why)
+        fprintf(stderr, "bttf-gate: %s %s\n", why, peer);
+    exit(0);
+}
+
+static void too_slow(int sig)
+{
+    static const char text[] = "bttf-gate: gave up a connection that was too slow\n";
+    (void)sig;
+    if (write(2, text, sizeof text - 1)) {}
+    _exit(0);
+}
+
+static int get(int fd, unsigned char *p, int n)
+{
+    int i;
+
+    for (; n > 0; p += i, n -= i)
+        if ((i = read(fd, p, n)) <= 0)
+            return 0;
+    return 1;
+}
+
+static int dial(int port)
+{
+    struct sockaddr_in to = {0};
+    struct timespec pause = {0, 100 * 1000 * 1000};
+    int fd, one = 1, tries;
+
+    to.sin_family = AF_INET;
+    to.sin_port = htons(port);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    for (tries = 0; tries < 50; tries++) {      /* it may still be starting */
+        fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd >= 0 && !connect(fd, (struct sockaddr *)&to, sizeof to)) {
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+            return fd;
+        }
+        close(fd);
+        nanosleep(&pause, NULL);
+    }
+    return -1;
+}
+
+/* What waits to be sent to one side. More is read for it only when it is empty. */
+typedef struct { unsigned char data[PIECES * (SECURE_DATA + SECURE_EXTRA) + SECURE_DATA]; int from, to; } Queue;
+
+static int flush(Queue *q, int fd)
+{
+    int i;
+
+    while (q->from < q->to) {
+        i = write(fd, q->data + q->from, q->to - q->from);
+        if (i < 0)
+            return errno == EAGAIN || errno == EINTR;
+        q->from += i;
+    }
+    q->from = q->to = 0;
+    return 1;
+}
+
+static void pass_on(Secure *s, int out, int in)
+{
+    static Queue to_client, to_server;
+    static unsigned char fresh[PIECES * SECURE_DATA];
+    struct pollfd p[2];
+    int n, i, part;
+
+    fcntl(out, F_SETFL, fcntl(out, F_GETFL) | O_NONBLOCK);
+    fcntl(in, F_SETFL, fcntl(in, F_GETFL) | O_NONBLOCK);
+    p[0].fd = out;
+    p[1].fd = in;
+    for (;;) {
+        p[0].revents = p[1].revents = 0;
+        p[0].events = (to_client.to ? POLLOUT : 0) | (to_server.to ? 0 : POLLIN);
+        p[1].events = (to_server.to ? POLLOUT : 0) | (to_client.to ? 0 : POLLIN);
+        if (poll(p, 2, must_encrypt ? 250 : -1) < 0 && errno != EINTR)
+            quit("poll failed for");
+        if (!to_server.to && p[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            while (to_server.to < SECURE_DATA) {
+                n = secure_read(s, out, to_server.data + to_server.to, SECURE_DATA);
+                if (n == 0) {
+                    flush(&to_server, in);
+                    return;
+                }
+                if (n < 0 && errno == EIO)
+                    quit("a message was not genuine from");
+                if (n < 0 && errno != EAGAIN && errno != EINTR)
+                    return;
+                if (n < 0)
+                    break;
+                to_server.to += n;
+            }
+        }
+        if (!to_client.to) {
+            n = p[1].revents & (POLLIN | POLLHUP | POLLERR) ? read(in, fresh, sizeof fresh) : -2;
+            /* Only now: whatever was drawn after the byte changed is encrypted. */
+            if (must_encrypt)
+                secure_insist(s, *must_encrypt != '0');
+            to_client.to = secure_confirm(s, to_client.data);
+            if (n != -2) {
+                if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+                    flush(&to_client, out);
+                    return;
+                }
+                for (i = 0; i < n; i += part) {
+                    part = n - i > SECURE_DATA ? SECURE_DATA : n - i;
+                    to_client.to += secure_seal(s, fresh + i, part, to_client.data + to_client.to);
+                }
+            }
+        }
+        if (!flush(&to_client, out) || !flush(&to_server, in))
+            return;
+    }
+}
+
+/* ---- pairing ---- */
+
+enum { CLOSED, NEW, OPEN, LATE };
+
+static int pairing(void)
+{
+    const char *minutes = getenv("PAIR_MINUTES");
+    char word[8] = "";
+    struct stat st;
+    char *end;
+    long most = PAIR_MINUTES;
+    int state;
+
+    if (fstat(PAIRED, &st) || !S_ISREG(st.st_mode) || pread(PAIRED, word, sizeof word - 1, 0) < 0)
+        return CLOSED;
+    state = !st.st_size ? NEW : !strncmp(word, "open", 4) ? OPEN : CLOSED;
+    if (state == CLOSED || (minutes && !strcmp(minutes, "unlimited")))
+        return state;
+    if (minutes && *minutes) {
+        most = strtol(minutes, &end, 10);
+        if (*end || most < 0 || most > 1000000)
+            most = PAIR_MINUTES;
+    }
+    return time(NULL) - st.st_mtime < most * 60 ? state : LATE;
+}
+
+static void end_pairing(void)
+{
+    if (pwrite(PAIRED, "paired\n", 7, 0) != 7)
+        fprintf(stderr, "bttf-gate: could not note that the server is paired\n");
+}
+
+/* The client has no key. Give it ours if it may have it, and end the pairing once it has saved that. */
+static void give_key(Secure *s, int fd, const char *key)
+{
+    struct flock one_at_a_time = {.l_type = F_WRLCK, .l_whence = SEEK_SET};     /* ends with this process */
+    char text[300], saved;
+    int state = fcntl(PAIRED, F_SETLK, &one_at_a_time) ? CLOSED : pairing(), n;
+
+    if (state == CLOSED || state == LATE) {
+        n = sprintf(text, "NO %s\n", state == LATE ? "late" : "paired");
+        secure_write(s, fd, text, n);
+        quit("did not give the key to");
+    }
+    n = sprintf(text, "KEY %s\n", key);
+    alarm(SAVE_SECONDS);
+    if (secure_write(s, fd, text, n) != n || secure_read(s, fd, &saved, 1) != 1 || saved != 'y')
+        quit("could not finish pairing with");
+    end_pairing();
+    quit("paired with");
+}
+
+static void serve(int fd, const char *key)
+{
+    unsigned char nonce[SECURE_NONCE], hello[SECURE_HELLO], answer[SECURE_ANSWER], proof[SECURE_PROOF], how, target;
+    char text[80];
+    Secure *s;
+    int i, n, in, one = 1;
+
+    signal(SIGALRM, too_slow);
+    alarm(START_SECONDS);
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    if (!secure_random(nonce, sizeof nonce))
+        quit("could not start for");
+    n = sprintf(text, "WHISPERER %d ", PROTOCOL);
+    for (i = 0; i < SECURE_NONCE; i++)
+        n += sprintf(text + n, "%02x", nonce[i]);
+    text[n++] = '\n';
+    if (write(fd, text, n) != n || !get(fd, &how, 1) || (how != 'k' && how != 'p') || !get(fd, hello, sizeof hello))
+        quit(NULL);             /* It only looked whether somebody is there. */
+    if (!(s = secure_new(1, how == 'p' ? SECURE_PAIRING : key, nonce)))
+        quit("could not start for");
+    if (!secure_answer(s, hello, answer) || write(fd, answer, sizeof answer) != sizeof answer
+        || !get(fd, proof, sizeof proof) || !secure_accept(s, proof)) {
+        sleep(1);               /* and keep a place taken: nobody can try many keys */
+        quit("refused");
+    }
+    if (how == 'p')
+        give_key(s, fd, key);
+    if (pairing() == NEW)
+        end_pairing();          /* The user typed the key. */
+    if (secure_read(s, fd, &target, 1) != 1 || (target != 's' && target != 'v'))
+        quit("no known request from");
+    alarm(0);
+    in = dial(target == 's' ? SETTINGS : PICTURE);
+    if (in < 0)
+        quit("nothing answers inside for");
+    fprintf(stderr, "bttf-gate: %s for %s\n", target == 's' ? "settings" : "picture", peer);
+    if (target == 's')
+        must_encrypt = NULL;    /* The client doesn't ask for anything else there. */
+    pass_on(s, fd, in);
+    secure_free(s);
+}
+
+static void find_must_encrypt(void)
+{
+    static const char always = '1';
+    char path[1024];
+    void *at = MAP_FAILED;
+    int fd;
+
+    must_encrypt = &always;
+    snprintf(path, sizeof path, "%s/.config/bttf-sites/now", getenv("HOME") ? getenv("HOME") : "");
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 && lseek(fd, 0, SEEK_END) > 0)
+        at = mmap(NULL, 1, PROT_READ, MAP_SHARED, fd, 0);
+    if (at == MAP_FAILED)
+        fprintf(stderr, "bttf-gate: can't tell which sites are open, so everything is encrypted\n");
+    else
+        must_encrypt = at;
+    close(fd);
+}
+
+int main(void)
+{
+    char key[256];
+    struct sockaddr_in at = {0}, from;
+    socklen_t size;
+    int listener, fd, n, one = 1, children = 0;
+
+    prctl(PR_SET_DUMPABLE, 0);  /* other programs of this user can't look into its memory */
+    signal(SIGPIPE, SIG_IGN);
+    find_must_encrypt();
+    if (!secure_test()) {
+        fprintf(stderr, "bttf-gate: this build calculates wrong\n");
+        return 1;
+    }
+    n = pread(0, key, sizeof key - 1, 0);       /* "start" and serve-client read it too */
+    while (n > 0 && strchr(" \t\r\n", key[n - 1]))
+        n--;
+    if (n < 11) {
+        fprintf(stderr, "bttf-gate: no usable key\n");
+        return 1;
+    }
+    key[n] = 0;
+    close(0);
+    open("/dev/null", O_RDONLY);
+    at.sin_family = AF_INET;
+    at.sin_port = htons(PORT);
+    at.sin_addr.s_addr = htonl(INADDR_ANY);
+    listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&at, sizeof at) || listen(listener, 16)) {
+        perror("bttf-gate: port 5902");
+        return 1;
+    }
+    for (;;) {
+        while (children > 0 && waitpid(-1, NULL, children < MOST ? WNOHANG : 0) > 0)
+            children--;
+        size = sizeof from;
+        fd = accept(listener, (struct sockaddr *)&from, &size);
+        if (fd < 0)
+            continue;
+        inet_ntop(AF_INET, &from.sin_addr, peer, sizeof peer);
+        n = fork();
+        if (n == 0) {
+            close(listener);
+            serve(fd, key);
+            exit(0);
+        }
+        if (n > 0)
+            children++;
+        close(fd);
+    }
+}

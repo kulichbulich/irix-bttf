@@ -14,15 +14,16 @@ Its README also says what to try, what to report and what the known limits
 are.
 
 
-READ THIS FIRST: IT IS NOT ENCRYPTED
-------------------------------------
+READ THIS FIRST: NOBODY HAS AUDITED THE ENCRYPTION
+--------------------------------------------------
 
-The picture and everything you type cross your network unencrypted. Anyone
-on that network can read along.
+The connection is encrypted. Claude, an AI, wrote most of the encryption from
+scratch, following the published ChaCha20-Poly1305 specification. It does not
+come from a library that experts have checked. AI makes mistakes, and in
+encryption they are easy to miss.
 
   - Use it only on a home network that you trust. Never over the internet.
-  - Do not type passwords into it, and do not use it for banking, mail or
-    anything else that is sensitive.
+  - Do not use it for banking or anything else that is sensitive.
 
 
 WHAT YOU NEED
@@ -55,18 +56,26 @@ With the script:
         ./bttf-server.sh start
 
     It downloads and starts the server. Then it shows this machine's
-    address and a key, which you need on the SGI.
+    address and a key.
 
 With Docker Compose:
 
         docker compose up -d
         docker exec bttf-server show-key
 
-    The second line shows the key. Find this machine's own address on your
-    network, such as 192.168.1.20, with:
+    The second line shows the key, if you need it. Find this machine's own
+    address on your network, such as 192.168.1.20, with:
 
         hostname -I                     (Linux: it is usually the first one)
         ipconfig getifaddr en0          (Mac: use en1 if this shows nothing)
+
+For 10 minutes, the first SGI that connects gets the key by itself. You only
+type the address there. This has a known weakness: somebody else on your
+network could connect first. Then your SGI is refused and says so. To make a
+new key, which locks the other one out, remove the server (see REMOVING IT)
+and start it again. To always type the key instead, start the server the first
+time with PAIR_MINUTES=0 in front. Another number changes the time, and
+"unlimited" waits until an SGI has connected.
 
 Keep the key to yourself: anyone on your network who has it can open and
 use the browser.
@@ -82,6 +91,7 @@ In this folder, with the script:
     ./bttf-server.sh stop                   stop it
     ./bttf-server.sh start                  start it again
     ./bttf-server.sh key                    show the key again
+    ./bttf-server.sh pair                   give one more SGI the key by itself
     ./bttf-server.sh update                 get and start a newer version
 
 With Docker Compose:
@@ -89,6 +99,7 @@ With Docker Compose:
     docker compose stop                     stop it
     docker compose up -d                    start it again
     docker exec bttf-server show-key        show the key again
+    docker exec bttf-server pair            give one more SGI the key by itself
     docker compose pull                     get a newer version, and then
     docker compose up -d                    start that
 
@@ -136,7 +147,7 @@ IF SOMETHING GOES WRONG
 -----------------------
 
 Docker says "port is already allocated"
-    Another program uses port 5901 or 5902, often a VNC server. Stop it.
+    Another program uses port 5902, often a VNC server. Stop it.
 
 Chromium stops at once, and "docker logs bttf-server" mentions a
 sandbox or namespaces

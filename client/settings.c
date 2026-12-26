@@ -46,9 +46,10 @@
 #define PATHLEN 1024
 
 /* The lines of the file that this window edits. */
-enum { HOST, PORT, KEY, MAX, SIZE, COLOURS, RESTART, VIEWER, NAMED, SETTINGS };
+enum { HOST, PORT, KEY, MAX, SIZE, COLOURS, RESTART, VIEWER, NAMED, ENCRYPTION, SETTINGS };
 static const char *const names[SETTINGS] = {
-    "Host", "Port", "Key", "MaxSize", "Size", "Colours", "Restart", "Viewer", "NameBTTF"
+    "Host", "Port", "Key", "MaxSize", "Size", "Colours", "Restart", "Viewer", "NameBTTF",
+    "Encryption"
 };
 
 static char now[SETTINGS][VALUE];       /* what the window shows. "" means no such line */
@@ -79,6 +80,12 @@ static const char *usual = "800x600";   /* both, without a line in the file. See
 static int monitor_w, monitor_h;
 static Widget desktop_colours, own_colours, restart_now, restart_later, jpeg, named;
 static Widget show_typed;
+/* The first is the one without a line in the file. */
+static const char *const ciphers[][2] = {
+    { "ChaCha20", "" }, { "None", "none" }
+};
+#define CIPHERS 2
+static Widget cipher_menu, cipher[CIPHERS];
 #define MASK "***-***-***"
 static int replacing;                   /* the first letters typed over MASK are on their way */
 static char typed[VALUE];               /* the key that is being typed, which its field may show as stars */
@@ -288,7 +295,7 @@ static int save(void)
 
 static void show_key_state(void)
 {
-    set_label(key_state, !now[KEY][0] ? "Not set" : strcmp(now[KEY], saved[KEY]) ? "Not saved" : "Saved");
+    set_label(key_state, !now[KEY][0] ? "Automatic" : strcmp(now[KEY], saved[KEY]) ? "Not saved" : "Saved");
 }
 
 /* Forget what was typed. The saved key takes its place, or MASK without Show. */
@@ -341,7 +348,7 @@ static int take_fields(void)
         ;
     if (text[i])
         problem = "That key has a line break or an odd character.";
-    else if (!text[0] || !strcmp(text, MASK) || !strcmp(text, now[KEY]))
+    else if (!strcmp(text, MASK) || !strcmp(text, now[KEY]))
         refresh_key(XmToggleButtonGetState(show_typed));
     else if (strchr(text, '*'))         /* most likely some of MASK, by mistake */
         problem = "A key can't have a * in it.";
@@ -491,6 +498,12 @@ static void named_chosen(Widget w, XtPointer data, XtPointer call)
     say("");
 }
 
+static void cipher_chosen(Widget w, XtPointer data, XtPointer call)
+{
+    change(ENCRYPTION, (char *)data);
+    say("");
+}
+
 static void add_size(struct sizes *of, const char *value)
 {
     char label[VALUE + 8], *x;
@@ -548,6 +561,9 @@ static void show(void)
     XmToggleButtonSetState(restart_later, !strcmp(now[RESTART], "no"), False);
     XmToggleButtonSetState(jpeg, strcmp(now[VIEWER], "-exact") != 0, False);
     XmToggleButtonSetState(named, strcmp(now[NAMED], "no") != 0, False);
+    for (i = CIPHERS - 1; i > 0 && strcmp(ciphers[i][1], now[ENCRYPTION]); i--)
+        ;
+    XtVaSetValues(cipher_menu, XmNmenuHistory, cipher[i], NULL);
     problem = "";
     say("");
 }
@@ -559,7 +575,7 @@ static void apply(Widget w, XtPointer data, XtPointer call)
     if (!take_fields() || !save())
         return;
     show();
-    say("Saved. Max Window Size applies now, the rest when you next open the browser.");
+    say("Saved. Max Window Size and Display Encryption apply now, the rest when you reopen the browser.");
 }
 
 /* What wasn't applied is forgotten. */
@@ -628,15 +644,20 @@ static void show_help(Widget w, XtPointer data, XtPointer call)
 {
     dialog(XmDIALOG_INFORMATION, "Browser Settings Help",
         "These settings are for the browser that runs on another machine.\n"
-        "Apply saves your changes. A new Max Window Size takes effect right away, and\n"
-        "the rest the next time you open the browser. Cancel forgets what you haven't\n"
-        "applied.\n"
+        "Apply saves your changes. Max Window Size and Display Encryption take effect\n"
+        "right away, and the rest the next time you open the browser. Cancel forgets\n"
+        "what you haven't applied.\n"
         "\n"
         "Address and Port: where the server runs.\n"
         "\n"
-        "Key: what the server shows when you start it. It is saved\n"
-        "where only you can read it. Type a new one to replace it. Show lets you see the\n"
-        "saved key, or the one that you are typing.\n"
+        "Key: leave it empty for a new server, which gives its key to the first computer that\n"
+        "asks, for some minutes after its start. Or type the key that the server shows. It is\n"
+        "saved where only you can read it. Show lets you see it.\n"
+        "\n"
+        "Display Encryption: how the picture crosses your network, from the server to here.\n"
+        "It has nothing to do with a website's own https. What you type is always encrypted.\n"
+        "None is faster on slow machines, but others on your network could see your pages.\n"
+        "The padlock in the status bar is red and open then.\n"
         "\n"
         "Max Window Size: how large the window can become. The page follows when you\n"
         "resize the window. Larger pages need more memory and send more over the network.\n"
@@ -726,7 +747,7 @@ static void draw_icon(Widget w, XtPointer data, XtPointer call)
     XDrawLine(d, win, gc, 25, 40, 25, 31);
 }
 
-#define ROWS 9
+#define ROWS 10
 static Widget captions[ROWS];
 static int rows;
 
@@ -810,6 +831,29 @@ static void make_sizes(struct sizes *of, Widget parent, const char *first, char 
     help_for(of->menu, help);
 }
 
+static void make_ciphers(Widget parent)
+{
+    Widget menu = XmCreatePulldownMenu(parent, "ciphers", NULL, 0);
+    XmString s;
+    Arg args[3];
+    int i;
+
+    for (i = 0; i < CIPHERS; i++) {
+        s = XmStringCreateSimple((char *)ciphers[i][0]);
+        cipher[i] = XtVaCreateManagedWidget("cipher", xmPushButtonWidgetClass, menu, XmNlabelString, s, NULL);
+        XmStringFree(s);
+        XtAddCallback(cipher[i], XmNactivateCallback, cipher_chosen, (XtPointer)ciphers[i][1]);
+    }
+    XtSetArg(args[0], XmNsubMenuId, menu);
+    XtSetArg(args[1], XmNmarginWidth, 0);
+    XtSetArg(args[2], XmNmarginHeight, 0);
+    cipher_menu = XmCreateOptionMenu(parent, "cipher_menu", args, 3);
+    XtUnmanageChild(XmOptionLabelGadget(cipher_menu));
+    after(cipher_menu, captions[rows - 1]);
+    XtManageChild(cipher_menu);
+    help_for(cipher_menu, "How the picture crosses your network. What you type is always encrypted.");
+}
+
 static void build(void)
 {
     Widget form, head, icon, column, r, radio, buttons;
@@ -847,7 +891,7 @@ static void build(void)
     r = row(column, "Key:");
     key = field(r, 24, VALUE - 1);
     XtAddCallback(key, XmNmodifyVerifyCallback, hide_key, NULL);
-    help_for(key, "Type a new key to replace the saved one.");
+    help_for(key, "Leave it empty for a new server, which gives its key by itself.");
     key_state = XtVaCreateManagedWidget("key_state", xmLabelWidgetClass, r, NULL);
     set_font(key_state, "SGI_DYNAMIC PlainLabelFont");
     s = XmStringCreateSimple("Show");
@@ -860,6 +904,9 @@ static void build(void)
     XtAddCallback(show_typed, XmNvalueChangedCallback, show_chosen, NULL);
     help_for(show_typed, "Show the saved key, or the one that you are typing.");
     after(key_state, show_typed);
+
+    r = row(column, "Display Encryption:");
+    make_ciphers(r);
 
     find_usual();
     r = row(column, "Max Window Size:");

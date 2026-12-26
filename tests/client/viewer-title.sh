@@ -1,6 +1,6 @@
 #!/bin/sh
 # Checks the title path without an SGI: builds the patched viewer on Linux and reads its window title.
-# usage: tests/client/viewer-title.sh BUILD     (BUILD made by client/viewer/fetch.sh; needs the nvdemo image)
+# usage: tests/client/viewer-title.sh BUILD     (BUILD made by client/viewer/layout.sh; needs the nvdemo image)
 set -eu
 build=$(cd "$1" && pwd); cd "$(dirname "$0")/../.."
 docker build -q -t viewer-title - <<'D' >/dev/null

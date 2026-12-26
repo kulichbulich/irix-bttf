@@ -15,13 +15,17 @@ services:
     memswap_limit: ${MEMORY:-3g}
     # Only to make and read the key. The container gives up root before it starts the browser.
     user: root
+    environment:
+      # A new server gives its key to the first SGI that connects, for this many minutes after its start.
+      # "unlimited" sets no limit, and 0 turns it off. For one more SGI: docker exec bttf-server pair
+      PAIR_MINUTES: ${PAIR_MINUTES:-10}
     security_opt:
       - seccomp:./seccomp.json    # Chromium's own sandbox needs it
       - no-new-privileges:true
     ports:
-      # Not encrypted: for a home network that you trust, never the internet.
-      # To use one network only, put this machine's address there in front: 192.168.1.20:5901-5902:5901-5902
-      - 5901-5902:5901-5902
+      # Nobody has audited the encryption: for a home network that you trust, never the internet.
+      # To use one network only, put this machine's address there in front: 192.168.1.20:5902:5902
+      - 5902:5902
     volumes:
       - key:/var/lib/bttf-server
       # Downloads. /tmp is often emptied at a restart. For another folder, start it with

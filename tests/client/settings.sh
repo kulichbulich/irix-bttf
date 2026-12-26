@@ -2,7 +2,7 @@
 # Fills in the settings window, then opens the browser with what it saved.
 # usage: tests/client/settings.sh BUILD [PICTURES]
 # With NO_BUILD=1 it tests the image that IMAGE names, as it is.
-# BUILD is made by client/viewer/fetch.sh. Screenshots go to PICTURES. Needs Docker on Linux.
+# BUILD is made by client/viewer/layout.sh. Screenshots go to PICTURES. Needs Docker on Linux.
 # This is Linux's Motif 2.3; the window on an SGI has to be tried there.
 set -eu
 build=$(cd "$1" && pwd); pictures=${2:-}; cd "$(dirname "$0")/../.."; root=$PWD
@@ -46,19 +46,20 @@ press Tab Tab
 sgi xdotool type --file - < "$t/key"
 shot typed
 # Apply, and then back to the key.
-apply() { sgi xdotool mousemove 247 421 click 1; sleep 1; sgi xdotool mousemove 300 187 click 1; sleep 0.3; }
+apply() { sgi xdotool mousemove 247 456 click 1; sleep 1; sgi xdotool mousemove 300 187 click 1; sleep 0.3; }
 saved() { sgi sed -n "s/^$1: //p" .bttf-client; }
-press Tab space Up Up Return            # the largest size: from 1280x960 to 1024x768
+press Tab Tab space Up Up Return        # the largest size: from 1280x960 to 1024x768
 check "saves nothing before Apply" "$(sgi cat .bttf-client)" "$(printf 'Warned: yes\nSomething Else: 1')"
 apply
 check "a smaller maximum also lowers the default" "$(saved MaxSize) $(saved Size)" "1024x768 1024x768"
-press Tab space Down Return Tab space Down Return; apply
+press Tab Tab space Down Return Tab space Down Return; apply
 check "a larger maximum allows a larger default" "$(saved MaxSize) $(saved Size)" "1152x864 1152x864"
-press Tab space Up Return Tab space; shot too-large
+press Tab Tab space Up Return Tab space; shot too-large
 press Down Return; apply                      # past the larger ones, which are grey, to the first
 check "a default above the maximum can't be chosen" "$(saved MaxSize) $(saved Size)" "1024x768 last"
-press Tab Tab space Down Down Return; apply
+press Tab Tab Tab space Down Down Return; apply
 check "from the last size back to a fixed one" "$(saved Size)" 1024x768
+press Tab space Down Return             # no encryption
 press Tab Tab Tab Right space           # the browser's own colours
 press Tab Right space                   # no restart
 press Tab space                         # no JPEG
@@ -66,7 +67,7 @@ press Tab space                         # no BTTF in the name
 apply; shot filled
 press alt+F4
 check "closes" "$(sgi pgrep -c -f bttf-settings || true)" 0
-check "saves every setting" "$(sgi grep -v -e Warned -e Something .bttf-client | sort)" "$(printf 'Colours: no\nHost: ws-browser\nKey: %s\nMaxSize: 1024x768\nNameBTTF: no\nRestart: no\nSize: 1024x768\nViewer: -exact' "$(cat "$t/key")")"
+check "saves every setting" "$(sgi grep -v -e Warned -e Something .bttf-client | sort)" "$(printf 'Colours: no\nEncryption: none\nHost: ws-browser\nKey: %s\nMaxSize: 1024x768\nNameBTTF: no\nRestart: no\nSize: 1024x768\nViewer: -exact' "$(cat "$t/key")")"
 check "keeps lines it doesn't know" "$(sgi grep -e Warned -e Something .bttf-client)" "$(printf 'Warned: yes\nSomething Else: 1')"
 check "only the owner can read the file" "$(sgi stat -c %a .bttf-client)" 600
 
@@ -114,17 +115,19 @@ check "the stars are never saved" "$(key)" ant-bee-cow
 sgi xdotool mousemove 300 187 click 1; press End BackSpace
 check "deleting from the stars deletes them all" "$(field)" ""
 apply
-check "and an empty field keeps the key" "$(key)" ant-bee-cow
+check "and an empty field forgets the key" "$(key)" ""
 sgi xdotool mousemove 300 187 click 1; press End; sgi xdotool type --delay 1 dog-elk-fox; apply
-check "typing after the stars replaces the key" "$(key)" dog-elk-fox
+check "a new key can be typed there" "$(key)" dog-elk-fox
+sgi xdotool mousemove 300 187 click 1; press End; sgi xdotool type --delay 1 cat-owl-pig; apply
+check "typing after the stars replaces the key" "$(key)" cat-owl-pig
 sgi xdotool mousemove 300 187 click 1; press End; sgi xdotool type 'gnu*-hen'; apply; shot star
-check "a key with a star is not saved" "$(key)" dog-elk-fox
+check "a key with a star is not saved" "$(key)" cat-owl-pig
 sgi sh -c 'echo "Port: 7777" >> .bttf-client'      # changed elsewhere meanwhile
-sgi xdotool mousemove 399 421 click 1; sleep 1; shot reset
+sgi xdotool mousemove 399 456 click 1; sleep 1; shot reset
 press Return; apply
 check "a reset brings back the old settings" "$(sgi sort .bttf-client)" "$(sgi sort good)"
 check "leaves no other files" "$(sgi sh -c 'ls -d .bttf-client*')" .bttf-client
-press Tab space Up Return; sgi xdotool mousemove 323 421 click 1; sleep 1
+press Tab Tab space Up Return; sgi xdotool mousemove 323 456 click 1; sleep 1
 check "Cancel forgets what was not applied" "$(sgi sort .bttf-client; sgi pgrep -c -f bttf-settings || true)" "$(sgi sort good; echo 0)"
 
 docker exec -d -e DISPLAY=:0 ws-sgi sh -c 'w/bttf > open.log 2>&1; echo "exit $?" >> open.log'
@@ -142,11 +145,11 @@ sgi sh -c 'mkdir small; umask 077; printf "Host: x\nKey: ant-bee-cow\n" > small/
 docker exec -d -e DISPLAY=:1 -e HOME=/home/sgi/small ws-sgi sh -c 'w/bttf -settings > small.log 2>&1'; sleep 3
 [ -z "$pictures" ] || small import -silent -window root png:- > "$pictures/small.png"
 # From the preset, the largest that fits, one further down is the first entry again.
-for k in Tab Tab Tab space Up Down Return; do small xdotool key $k; sleep 0.3; done
-small xdotool mousemove 247 421 click 1; sleep 1; small xdotool mousemove 300 187 click 1
+for k in Tab Tab Tab Tab space Up Down Return; do small xdotool key $k; sleep 0.3; done
+small xdotool mousemove 247 456 click 1; sleep 1; small xdotool mousemove 300 187 click 1
 check "the preset is the largest size that fits" "$(small sed -n 's/^MaxSize: //p' small/.bttf-client)" 1024x768
-for k in Tab space Down Return; do small xdotool key $k; sleep 0.3; done
-small xdotool mousemove 247 421 click 1; sleep 1
+for k in Tab Tab space Down Return; do small xdotool key $k; sleep 0.3; done
+small xdotool mousemove 247 456 click 1; sleep 1
 check "and nothing larger is offered" "$(small sed -n 's/^MaxSize: //p' small/.bttf-client)" none
 [ $fail = 0 ] || sgi sh -c 'tail -n 5 *.log'
 exit $fail

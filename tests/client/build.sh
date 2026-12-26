@@ -14,4 +14,6 @@ mkdir ../part; (cd ../part; for f in $common embedded.c; do case $f in ../*) f=.
 	gcc $flags -I../vncviewer -DBTTF_CLIENT -Dmain=viewer_main -c $f; done)
 wait
 cd ..
-gcc -std=gnu89 -O1 -Wall -DSCHEMES="\"$HOME/schemes\"" -o bttf /repo/client/*.c part/*.o -lXm -lXmu -lXt -lXext -lX11 -ljpeg -lz -lm
+secure=/repo/server/secure
+gcc -O2 -w -c -I$secure/monocypher $secure/secure.c $secure/cipher.c $secure/monocypher/monocypher.c
+gcc -std=gnu89 -O1 -Wall -I$secure -DSCHEMES="\"$HOME/schemes\"" -o bttf /repo/client/*.c secure.o cipher.o monocypher.o part/*.o -lXm -lXmu -lXt -lXext -lX11 -ljpeg -lz -lm

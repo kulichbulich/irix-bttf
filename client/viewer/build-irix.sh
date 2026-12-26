@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the viewer on IRIX with MIPSpro. Everything stays in this folder.
-# VIEWERS="stock tuned" builds the original too, and TOOLS=1 the measuring tools.
+# TOOLS=1 builds the measuring tools too.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 littlejackal
 set -e
@@ -12,7 +12,7 @@ T=`pwd`; F="$ABI -O3 $OPT $W"
 case "$ABI" in -32*) F="$ABI -O2 $OPT $W";; esac
 # Without wrap_around_unsafe=off, MIPSpro 7.4.4m at -O3 miscompiles zlib 1.2.13: some data inflates wrong, without an error.
 F2="$ABI -O2 $OPT $W"
-if test ! -f lib/libjpeg.a; then mkdir -p lib inc
+if test ! -f lib/libz.a; then mkdir -p lib inc
  (cd dep/jpeg-6b; cp jconfig.cfg /dev/null; cat > jconfig.h <<X
 #define HAVE_PROTOTYPES
 #define HAVE_UNSIGNED_CHAR
@@ -20,8 +20,7 @@ if test ! -f lib/libjpeg.a; then mkdir -p lib inc
 #define HAVE_STDDEF_H
 #define HAVE_STDLIB_H
 X
- for f in jcomapi jutils jerror jmemmgr jmemnobs jdapimin jdapistd jdtrans jdatasrc jdmaster jdinput jdmarker jdhuff jdphuff jdmainct jdcoefct jdpostct jddctmgr jidctfst jidctflt jidctint jidctred jdsample jdcolor jquant1 jquant2 jdmerge jcparam jdatadst; do cc $F -c $f.c; done
- ar rc $T/lib/libjpeg.a *.o; cp jconfig.h jmorecfg.h jpeglib.h jerror.h $T/inc)
+ cp jconfig.h jmorecfg.h jpeglib.h jerror.h $T/inc)
  (cd dep/zlib-1.2.13; for f in adler32 crc32 inflate inffast inftrees zutil; do cc $F2 -DHAVE_UNISTD_H -c $f.c; done; ar rc $T/lib/libz.a *.o; cp zlib.h zconf.h $T/inc)
 fi
 if test ! -f lib/libjpeg4.a; then
@@ -30,22 +29,16 @@ if test ! -f lib/libjpeg4.a; then
  for f in jcomapi jutils jerror jmemmgr jmemnobs jdapimin jdapistd jdtrans jdatasrc jdmaster jdinput jdmarker jdhuff jdphuff jdmainct jdcoefct jdpostct jddctmgr jidctfst jidctflt jidctint jidctred jdsample jdcolor jquant1 jdmerge; do cc $F -c $f.c; done
  ar rc $T/lib/libjpeg4.a *.o)
 fi
-for v in ${VIEWERS:-tuned}; do
- J=$T/lib/libjpeg.a; test $v = tuned && J=$T/lib/libjpeg4.a
- (cd $v/libvncauth; cc $F2 -I. -I../include -c vncauth.c d3des.c
+(cd tuned/libvncauth; cc $F2 -I. -I../include -c vncauth.c d3des.c
   cd ../vncviewer; for f in argsresources caps colour cursor desktop dialogs fullscreen listen misc popup rfbproto selection shm sockets tunnel vncviewer; do cc $F2 -DMITSHM -I$T/inc -I../include -I. -I../libvncauth -c $f.c; done
-  n=vncviewer-$v; test $v = tuned && n=bttf-viewer
-  cc $ABI -o $T/$n *.o ../libvncauth/*.o $J $T/lib/libz.a ${XAW:--lXaw} -lXmu -lXt -lXext -lX11 -lm)
-done
+  cc $ABI -o $T/bttf-viewer *.o ../libvncauth/*.o $T/lib/libjpeg4.a $T/lib/libz.a ${XAW:--lXaw} -lXmu -lXt -lXext -lX11 -lm)
 # The same viewer as a part of bttf, without the Athena widgets that Motif can't share a program with.
-if test -d tuned; then
- rm -rf part; cp -r tuned/vncviewer part
- (cd part; rm -f *.o
+rm -rf part; cp -r tuned/vncviewer part
+(cd part; rm -f *.o
   for f in argsresources caps colour cursor desktop embedded listen misc rfbproto selection shm sockets tunnel vncviewer; do cc $F2 -DMITSHM -DBTTF_CLIENT -Dmain=viewer_main -I$T/inc -I$T/tuned/include -I. -I$T/tuned/libvncauth -c $f.c; done
   rm -f $T/lib/libviewer.a; ar rc $T/lib/libviewer.a *.o ../tuned/libvncauth/*.o)
-fi
 if test -d selftest-data; then # the compiled code against known answers
- cc $ABI -O0 $W -Iinc -Ituned/libvncauth -Ituned/include -o selftest selftest.c lib/libjpeg4.a lib/libz.a $v/libvncauth/*.o
+ cc $ABI -O0 $W -Iinc -Ituned/libvncauth -Ituned/include -o selftest selftest.c lib/libjpeg4.a lib/libz.a tuned/libvncauth/*.o
  ./selftest selftest-data
 fi
 test -n "$TOOLS" || exit 0

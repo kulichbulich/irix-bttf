@@ -13,8 +13,10 @@ build() {       # NAME ABI XAW
 	mkdir bin/$1
 	cp -r viewer work/$1
 	(cd work/$1 && ABI="$2" XAW="$3" ./build-irix.sh)
+	cp -r secure work/$1/secure
+	(cd work/$1/secure && ABI="$2" ./build-irix.sh)
 	cp -r client work/$1/client
-	(cd work/$1/client && make clean && make CFLAGS="$2 -O1" VIEWER=..)
+	(cd work/$1/client && make clean && make CFLAGS="$2 -O1 -I../secure" VIEWER=.. SECURE=../secure)
 	cp work/$1/client/bttf bin/$1
 	strip bin/$1/*
 	echo "=== $1 is built"

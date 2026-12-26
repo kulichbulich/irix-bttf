@@ -1,7 +1,7 @@
 #!/bin/sh
 # Checks without an SGI that the viewer shows the right picture on displays from 8 to 24 bits, at rest and
 # after scrolling and a video.
-# usage: tests/client/viewer-displays.sh BUILD [XTIGERVNC]     (BUILD made by client/viewer/fetch.sh; needs the image from tests/client/viewer-title.sh)
+# usage: tests/client/viewer-displays.sh BUILD [XTIGERVNC]     (BUILD made by client/viewer/layout.sh; needs the image from tests/client/viewer-title.sh)
 set -eu
 build=$(cd "$1" && pwd); server=${2:+-v $(realpath "$2"):/usr/bin/Xtigervnc:ro}; cd "$(dirname "$0")/../.."
 docker build -q -t viewer-displays - <<'D' >/dev/null
@@ -19,6 +19,29 @@ sed -i 's/out_color_space = JCS_RGB/out_color_space = JCS_EXT_RGBX/' tight.c
 gcc -std=gnu89 -fcommon -w -O2 -I../include -I../libvncauth -I. -o /tmp/viewer argsresources.c caps.c colour.c cursor.c \
 	desktop.c dialogs.c fullscreen.c listen.c misc.c popup.c rfbproto.c selection.c shm.c sockets.c tunnel.c vncviewer.c ../libvncauth/*.c \
 	-DMITSHM -lXaw -lXmu -lXt -lXext -lX11 -ljpeg -lz
+# No virtual display has pixels of 3 bytes any more. So let the viewer think that this one does: Xlib
+# turns such a picture into the display's own pixels when it is sent.
+cat >/tmp/packed.c <<'P'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+XPixmapFormatValues *XListPixmapFormats(Display *d, int *n)
+{
+    XPixmapFormatValues *f = ((XPixmapFormatValues *(*)(Display *, int *))dlsym(RTLD_NEXT, "XListPixmapFormats"))(d, n);
+    int i;
+    for (i = 0; f && i < *n; i++) if (f[i].depth == 24) f[i].bits_per_pixel = 24;
+    return f;
+}
+XImage *XCreateImage(Display *d, Visual *v, unsigned depth, int format, int offset, char *data, unsigned w, unsigned h, int pad, int line)
+{
+    XImage *i = ((XImage *(*)(Display *, Visual *, unsigned, int, int, char *, unsigned, unsigned, int, int))dlsym(RTLD_NEXT, "XCreateImage"))
+        (d, v, depth, format, offset, data, w, h, pad, line);
+    if (i && depth == 24 && format == ZPixmap && !data) { i->bits_per_pixel = 24; i->bytes_per_line = (w * 24 + 31) / 32 * 4; XInitImage(i); }
+    return i;
+}
+P
+gcc -shared -fPIC -w -o /tmp/packed.so /tmp/packed.c -ldl
 cat >/tmp/text.html <<'P'
 <title>text</title><body style="margin:0;font:16px sans-serif"><div style="background:#aaa;padding:20px">Text on a plain grey</div><script>
 for(let i=0;i<120;i++)document.write(`<div style="height:60px;background:hsl(${i*37},60%,${30+i%5*15}%)">Line ${i} on a colour</div><p>Line ${i} on white, with a <a href=#>link</a></p><div style="height:50px;background:linear-gradient(90deg,#000,hsl(${i*53},90%,50%),#fff)"></div>`)</script>
@@ -34,7 +57,7 @@ from PIL import Image, ImageChops, ImageFilter
 from Xlib import X, display
 
 # name, depth, Xvfb options, colour cells taken by other programs, worst mean colour error allowed
-MODES = [("24-bit", 24, [], 0, 0.1), ("16-bit", 16, [], 0, 1), ("15-bit", 15, [], 0, 1), ("12-bit", 12, ["-pixdepths", "12"], 0, 2),
+MODES = [("24-bit", 24, [], 0, 0.1), ("24-bit, packed", 24, [], 0, 0.1), ("16-bit", 16, [], 0, 1), ("15-bit", 15, [], 0, 1), ("12-bit", 12, ["-pixdepths", "12"], 0, 2),
          ("8-bit colormap", 8, ["-cc", "3"], 0, 3), ("8-bit colormap, all taken", 8, ["-cc", "3", "-extension", "RENDER"], 400, 3),
          ("8-bit fixed", 8, ["-cc", "4"], 0, 3)]
 env = lambda d: {"DISPLAY": d, "PATH": "/usr/bin:/bin"}
@@ -48,10 +71,11 @@ def shot(d):
     w = "root" if d == ":1" or not w else w[0]  # the window's own colormap may differ from the root's
     p = S.run(["import", "-window", w, "-depth", "8", "ppm:-"], env=env(d), stdout=-1, check=True).stdout
     open("/tmp/s.ppm", "wb").write(p); return Image.open("/tmp/s.ppm").convert("RGB").crop((0, 0, 1000, 640))
-def viewer(d):
+def viewer(d, name):
+    packed = "packed" in name
     # Only watching, as a viewer that closes would move the browser's pointer into the others' pictures.
-    return S.Popen(["/tmp/viewer", "-viewonly", "-x11cursor", "-compresslevel", "1", "-encodings", "copyrect tight", "-quality", "2", "-geometry", "+0+0",
-                    "localhost:1"], env=env(d), stdout=-3, stderr=open("/tmp/v" + d, "w"))
+    return S.Popen(["/tmp/viewer", *(["-xrm", "*useSharedMemory: False"] if packed else []), "-viewonly", "-x11cursor", "-compresslevel", "1", "-encodings", "copyrect tight", "-quality", "2", "-geometry", "+0+0",
+                    "localhost:1"], env={**env(d), **({"LD_PRELOAD": "/tmp/packed.so"} if packed else {})}, stdout=-3, stderr=open("/tmp/v" + d, "w"))
 def blur(i): return i.filter(ImageFilter.BoxBlur(4)).crop((10, 10, 990, 630))
 def flat(i, least):
     r, g, b = i.split()
@@ -73,20 +97,20 @@ for n, (name, depth, opts, taken, limit) in enumerate(MODES):
         try: cm.alloc_color(i * 160, i * 7919 % 65536, i * 104729 % 65536)
         except Exception: pass
     if taken: S.Popen(["openbox"], env=env(d), stdout=-3, stderr=-3)  # it installs the viewer's own colormap
-    tests.append([name, d, limit, viewer(d), keep])
+    tests.append([name, d, limit, viewer(d, name), keep])
 time.sleep(2)
 def step(what):
     shot_of_browser = shot(":1"); src = blur(shot_of_browser)
     seen = {t[1]: shot(t[1]) for t in tests}
     for t in tests: t[3].terminate(); t[3].wait()
     time.sleep(.5)
-    for t in tests: t[3] = viewer(t[1])
+    for t in tests: t[3] = viewer(t[1], t[0])
     time.sleep(2)
     for name, d, limit, v, _ in tests:
         fresh = shot(d); h = ImageChops.difference(src, blur(seen[d])).convert("L").histogram()
         err = sum(i * c for i, c in enumerate(h)) / sum(h)
         # Dots can move with the page, so below 24 bits compare squares of 8 pixels, which hold whole patterns.
-        size = 1 if name == "24-bit" else 8
+        size = 1 if name.startswith("24-bit") else 8
         diff = count(ImageChops.difference(seen[d].reduce(size), fresh.reduce(size)), 0 if size == 1 else 40)
         # Equal colours 4 rows apart have equal dots, unless there is a seam between them.
         seams = ImageChops.subtract(changes(seen[d]), changes(shot_of_browser)).histogram()[255]

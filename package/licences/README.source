@@ -1,14 +1,18 @@
 LICENCES
 ========
 
-dl/tightvnc.tar.bz2, and our changes to it in client/viewer/*.patch
+client/viewer/tightvnc/
+    TightVNC 1.3.10's viewer, with our changes.
     GNU General Public License, version 2 or later: GPL-2.txt
 
-dl/jpeg.tar.gz
+client/viewer/jpeg-6b/
     libjpeg 6b, by the Independent JPEG Group. libjpeg.txt
 
-dl/zlib.tar.gz
+client/viewer/zlib-1.2.13/
     zlib 1.2.13. zlib.txt
+
+server/secure/monocypher/
+    Monocypher 4.0.3. monocypher.txt
 
 Everything else
     Copyright (C) 2026 littlejackal. GNU General Public License, version 2

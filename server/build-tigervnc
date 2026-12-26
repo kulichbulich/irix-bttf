@@ -1,0 +1,35 @@
+#!/bin/sh
+# Build the VNC server from tigervnc/, together with Debian's X server source: build-tigervnc SOURCE OUT
+# The Dockerfile runs it and installs what it needs. The options are Debian's for its own TigerVNC, without
+# the parts that have nothing to do with the server.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 littlejackal
+set -eu
+source=$(cd "$1" && pwd); out=$2; build=$source/build; x=$source/unix/xserver; jobs=$(nproc)
+export DEB_BUILD_MAINT_OPTIONS=hardening=+all DEB_LDFLAGS_MAINT_APPEND=-Wl,--as-needed
+eval "$(cd / && dpkg-buildflags --export=sh)"
+
+# TigerVNC's part of the server is a folder in the X server's source, and a patch to it.
+tar xJf /usr/src/xorg-server.tar.xz -C "$x" --strip-components 1
+patch -d "$x" -p1 < "$source/unix/xserver21.patch"
+
+cmake -S "$source" -B "$build" -DCMAKE_BUILD_TYPE=None -DBUILD_VIEWER=OFF -DENABLE_NLS=OFF -DENABLE_H264=OFF \
+	-DENABLE_GNUTLS=ON -DENABLE_NETTLE=ON
+make -C "$build" -j"$jobs" os rdr network rfb unixcommon
+
+cd "$x" && autoreconf -fi
+mkdir -p "$build/unix/xserver"; cd "$build/unix/xserver"
+"$x/configure" --prefix=/usr --sysconfdir=/etc --localstatedir=/var --runstatedir=/run --libexecdir=/usr/lib/xorg \
+	--with-module-dir=/usr/lib/xorg/modules --with-serverconfig-path=/usr/lib/xorg \
+	--with-xkb-path=/usr/share/X11/xkb --with-xkb-output=/var/lib/xkb --with-shared-memory-dir=/dev/shm \
+	--with-default-font-path=/usr/share/fonts/X11/misc,/usr/share/fonts/X11/Type1,built-ins \
+	--with-os-name=linux --with-os-vendor=Debian --with-builderstring="irix-bttf" --with-sha1=libnettle \
+	--disable-static --disable-dependency-tracking --disable-selective-werror --disable-unit-tests --without-dtrace \
+	--disable-xorg --disable-xvfb --disable-xnest --disable-xephyr --disable-xwayland --disable-xwin --disable-xquartz \
+	--disable-config-hal --disable-config-udev --disable-systemd-logind --disable-libunwind --disable-xf86bigfont \
+	--disable-dri --enable-dri2 --enable-dri3 --enable-glx --enable-libdrm --enable-xshmfence \
+	--enable-mitshm --enable-xres --enable-dbe --enable-dpms --enable-composite --enable-record --enable-xv \
+	--enable-screensaver --enable-xdmcp --enable-xdm-auth-1 --enable-present --enable-xinerama \
+	--enable-xace --enable-xcsecurity --enable-xselinux
+make -j"$jobs"
+strip -o "$out" hw/vnc/Xvnc

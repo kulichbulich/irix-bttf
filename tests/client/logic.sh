@@ -5,8 +5,12 @@ set -eu
 cd "$(dirname "$0")/../.."; root=$PWD
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 mkdir -p "$t/bin" "$t/home" "$t/schemes/Test"
+${CC:-cc} -O1 -w -c -o "$t/secure.o" -Iserver/secure/monocypher server/secure/secure.c
+${CC:-cc} -O1 -w -c -o "$t/cipher.o" server/secure/cipher.c
+${CC:-cc} -O1 -w -c -o "$t/monocypher.o" server/secure/monocypher/monocypher.c
+CFLAGS="${CFLAGS:-} -Iserver/secure"
 ${CC:-cc} -std=c89 -pedantic -Wall -Wextra -Wno-deprecated-declarations -g -fsanitize=address,undefined \
-	-D_DEFAULT_SOURCE -DALONE -Wno-unused-parameter -DSCHEMES="\"$t/schemes\"" ${CFLAGS:-} -o "$t/bin/bttf" client/bttf-client.c ${LDFLAGS:-} -lX11
+	-D_DEFAULT_SOURCE -DALONE -Wno-unused-parameter -DSCHEMES="\"$t/schemes\"" ${CFLAGS:-} -o "$t/bin/bttf" client/bttf-client.c "$t/secure.o" "$t/cipher.o" "$t/monocypher.o" ${LDFLAGS:-} -lX11
 export HOME="$t/home"
 fail=0
 check() { if [ "$2" = "$3" ]; then echo "ok: $1"; else echo "FAIL: $1"; echo "  got:    $2"; echo "  wanted: $3"; fail=1; fi; }
@@ -55,10 +59,15 @@ check "only a place is taken as a place" "$(wc -l < "$t/usage" | tr -d ' ') $(gr
 check "a label comes last" "$(run -label x -geometry +1+1 | grep -c usage) $(run -geometry +1+1 -label x)" "1 bttf: Not set up yet. Run: bttf -settings"
 check "not set up" "$(run)" "bttf: Not set up yet. Run: bttf -settings"
 check "opens the settings first" "$(DISPLAY=none:9 run)" settings
-printf 'Host: example\n' > "$HOME/.bttf-client"; chmod 600 "$HOME/.bttf-client"
+printf 'Port: 5902\n' > "$HOME/.bttf-client"; chmod 600 "$HOME/.bttf-client"
 check "incomplete settings" "$(run)" "bttf: The settings are incomplete. Run: bttf -settings"
 rm "$HOME/.bttf-client"
-check "no key" "$(echo | run -setup example)" "bttf: There is no key. Nothing was saved."
+echo a-b-c | run -setup example >/dev/null
+check "no key" "$(echo | run -setup example)" "Saved in $HOME/.bttf-client
+There is no key. The first start asks the server for it."
+check "and it forgets the old one" "$(cat "$HOME/.bttf-client")" "$(printf 'Host: example\nPort: 5902\nKey: ')"
+check "closing without a key does nothing" "$(run -close 1f)" ""
+rm "$HOME/.bttf-client"
 mkdir "$t/short"; echo a-b-c | HOME="$t/short" "$t/bin/bttf" -setup x >/dev/null
 check "leaves a short key to the container" "$(sed -n 's/^Key: //p' "$t/short/.bttf-client")" a-b-c
 echo 0123456789abcdef0123 | run -setup example:6000 >/dev/null
@@ -72,10 +81,10 @@ check "a second setup keeps other lines" "$(cat "$HOME/.bttf-client")" "Host: ot
 Port: 5902
 Key: fedcba9876543210fedc
 Size: 800x600"
-for bad in "$(printf 'fedcba9876543210\351')" "$(printf 'fedcba98\t76543210')" " fedcba9876543210" "" "$(printf '%0256d' 1)"; do
+for bad in "$(printf 'fedcba9876543210\351')" "$(printf 'fedcba98\t76543210')" " fedcba9876543210" "$(printf '%0256d' 1)"; do
 	echo "$bad" | run -setup third 2>&1 | grep -c 'Nothing was saved' >> "$t/refused" || true
 done
-check "refuses empty and long keys, and keys that aren't plain ASCII" "$(tr -d '\n' < "$t/refused"; head -1 "$HOME/.bttf-client")" "11111Host: other"
+check "refuses long keys, and keys that aren't plain ASCII" "$(tr -d '\n' < "$t/refused"; head -1 "$HOME/.bttf-client")" "1111Host: other"
 mkdir "$t/long"; printf '%0255d\n' 1 | HOME="$t/long" "$t/bin/bttf" -setup x >/dev/null
 check "saves the longest key whole" "$(tail -1 "$t/long/.bttf-client")" "Key: $(printf '%0255d' 1)"
 sh -c 'exit' & gone=$!; wait "$gone"
@@ -113,9 +122,9 @@ Bool XQueryPointer(Display *d, Window w, Window *r, Window *c, int *a, int *b, i
 { (void)d; (void)w; (void)r; (void)c; (void)a; (void)b; (void)x; (void)y; (void)m; return 0; }
 C
 chmod +x "$t/xconfirm"; mkdir "$t/warn"; touch "$t/shown"
-build() { ${CC:-cc} -D_DEFAULT_SOURCE -DALONE -Wno-deprecated-declarations -DXCONFIRM="\"$2\"" ${CFLAGS:-} -o "$1" client/bttf-client.c "$t/display.c" ${LDFLAGS:-} -lX11; }
+build() { ${CC:-cc} -D_DEFAULT_SOURCE -DALONE -Wno-deprecated-declarations -DXCONFIRM="\"$2\"" ${CFLAGS:-} -o "$1" client/bttf-client.c "$t/display.c" "$t/secure.o" "$t/cipher.o" "$t/monocypher.o" ${LDFLAGS:-} -lX11; }
 build "$t/warn/bttf" "$t/xconfirm"; build "$t/warn/plain" "$t/no-dialog"
-fresh() { printf 'Host: 127.0.0.1\nPort: 9\nKey: 0123456789abcdef0123' > "$HOME/.bttf-client"; chmod 600 "$HOME/.bttf-client"; }
+fresh() { printf 'Host: 127.0.0.1\nPort: 9\nEncryption: none\nKey: 0123456789abcdef0123' > "$HOME/.bttf-client"; chmod 600 "$HOME/.bttf-client"; }
 start() { echo "$1" > "$t/answer"; code=0; DISPLAY=${2:-fake:0} "$t/warn/bttf" >/dev/null 2>"$t/said" || code=$?; echo "$code, shown $(wc -l < "$t/shown" | tr -d ' ') times, saved $(grep -c '^Warned: yes$' "$HOME/.bttf-client" 2>/dev/null || true)"; }
 fresh
 check "Cancel stops, and saves nothing" "$(start Cancel)" "0, shown 1 times, saved 0"
@@ -130,8 +139,11 @@ check "it went on to the window" "$(grep -c "^window " "$t/said")" 1
 check "the other lines are kept" "$(cat "$HOME/.bttf-client")" "Warned: yes
 Host: 127.0.0.1
 Port: 9
+Encryption: none
 Key: 0123456789abcdef0123"
 check "it isn't shown again" "$(start Cancel)" "0, shown 4 times, saved 1"
+sed -i.bak '/Encryption/d; /Warned/d' "$HOME/.bttf-client"; rm "$HOME/.bttf-client.bak"
+check "with encryption there is no warning" "$(start Cancel)" "0, shown 4 times, saved 0"
 check "the file is still private" "$(ls -l "$HOME/.bttf-client" | cut -c1-10)" "-rw-------"
 fresh
 check "deleted settings aren't made again" "$(start gone; ls "$HOME/.bttf-client" 2>/dev/null || true)" "1, shown 5 times, saved "
@@ -183,7 +195,7 @@ int main(void)
     return 0;
 }
 C
-${CC:-cc} -D_DEFAULT_SOURCE -DALONE -Wno-deprecated-declarations -Iclient ${CFLAGS:-} -o "$t/mac" "$t/mac.c" ${LDFLAGS:-} -lX11
+${CC:-cc} -D_DEFAULT_SOURCE -DALONE -Wno-deprecated-declarations -Iclient ${CFLAGS:-} -o "$t/mac" "$t/mac.c" "$t/secure.o" "$t/cipher.o" "$t/monocypher.o" ${LDFLAGS:-} -lX11
 check "signs messages of every length correctly" "$("$t/mac" | cksum)" "$(python3 - <<'P' | cksum
 import hashlib, hmac
 for k in (16, 48, 80):
@@ -191,4 +203,6 @@ for k in (16, 48, 80):
         print(hmac.new(b"k" * k, b"settings 0123456789abcdef0123456789abcdef\n" + b"b" * n, hashlib.sha256).hexdigest())
 P
 )"
+${CC:-cc} -std=c89 -Wall -Wno-deprecated-declarations -g -fsanitize=address,undefined -Iclient -o "$t/sites" tests/client/sites.c client/sites.c
+check "understands the sites of the enforcement list" "$("$t/sites" 2>&1)" "sites ok"
 exit $fail

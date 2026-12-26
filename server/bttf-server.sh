@@ -2,6 +2,7 @@
 # Download and run the server, which is the browser for your SGI, on a Linux PC or a Mac with Docker.
 # usage: sh bttf-server.sh start [ADDRESS]   start it, and show the key that the SGI asks for
 #        sh bttf-server.sh key               show the key again
+#        sh bttf-server.sh pair              let one more SGI get the key by itself
 #        sh bttf-server.sh stop              stop it
 #        sh bttf-server.sh update            get the newest version. Pages and browser settings are lost
 #        sh bttf-server.sh remove            remove it all: pages, settings, key and image
@@ -10,7 +11,9 @@
 # folder, put DOWNLOADS=/full/path in front of "sh" the first time. "remove" leaves them alone.
 # The browser may use three quarters of this machine's memory, or of what Docker has on a Mac. For
 # another limit, put for example MEMORY=3g in front of "sh". At the limit, Linux stops a page.
-# Not encrypted: for a home network that you trust, never the internet.
+# A new server gives its key to the first SGI that connects, for 10 minutes. For another time, put for
+# example PAIR_MINUTES=30 in front of "sh" the first time. "unlimited" sets no limit, and 0 turns it off.
+# Nobody has audited the encryption: for a home network that you trust, never the internet.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 littlejackal
 set -eu
@@ -22,18 +25,19 @@ here=$(cd "$(dirname "$0")" && pwd)
 seccomp() { cat "$here/seccomp.json"; }
 
 die() { echo "$*" >&2; exit 1; }
-usage() { sed -n '3,13s/^# //p' "$0" >&2; exit 1; }
+usage() { sed -n '3,16s/^# //p' "$0" >&2; exit 1; }
 exists() { docker container inspect "$name" >/dev/null 2>&1; }
 saves() { about '{{range .HostConfig.Binds}}{{println .}}{{end}}' | sed -n 's|:/home/browser/Downloads.*||p'; }
 # What the container may use, in bytes. "0" is no limit.
 memory() { about '{{.HostConfig.Memory}}'; }
-listens() { about '{{(index (index .HostConfig.PortBindings "5901/tcp") 0).HostIp}}'; }
+pair_minutes() { about '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^PAIR_MINUTES=//p'; }
+listens() { about '{{(index (index .HostConfig.PortBindings "5902/tcp") 0).HostIp}}'; }
 about() { docker container inspect -f "$1" "$name"; }
 not_compose() {
 	! exists || [ -z "$(about '{{index .Config.Labels "com.docker.compose.project"}}')" ] ||
 		die "Docker Compose started this container, so use Compose for this: $1"
 }
-# usage: create ADDRESS DOWNLOADS MEMORY
+# usage: create ADDRESS DOWNLOADS MEMORY PAIR_MINUTES
 create() {
 	downloads=${2:-/tmp/bttf-downloads}
 	# Anyone can make things in /tmp, so don't follow a link there to somewhere else.
@@ -53,8 +57,8 @@ create() {
 	docker run -d --name "$name" --user root --init --restart unless-stopped --shm-size 1g \
 		--memory "$memory" --memory-swap "$memory" \
 		--security-opt seccomp="$profile" --security-opt no-new-privileges \
-		-p "${1:+$1:}5901-5902:5901-5902" -v "$volume:/var/lib/bttf-server" \
-		-v "$downloads:/home/browser/Downloads" "$image" >/dev/null || {
+		-p "${1:+$1:}5902:5902" -v "$volume:/var/lib/bttf-server" \
+		-e PAIR_MINUTES="${4:-10}" -v "$downloads:/home/browser/Downloads" "$image" >/dev/null || {
 		docker rm -f "$name" >/dev/null 2>&1 || true
 		die "The server could not start. If a port is in use, stop the other program, often a VNC server."; }
 }
@@ -77,6 +81,7 @@ show() {
 	echo "The server is running. On the SGI, use"
 	echo "  address: $(address)"
 	echo "  key:     $key"
+	docker exec "$name" pair status 2>/dev/null || true
 	downloads=$(saves)
 	[ -z "$downloads" ] || echo "Downloads go to $downloads on this machine."
 	[ -z "$downloads" ] || docker exec -u browser "$name" test -w /home/browser/Downloads ||
@@ -84,19 +89,22 @@ show() {
 }
 
 [ $# = 1 ] || { [ $# = 2 ] && [ "$1" = start ]; } || usage
-case $1 in start|key|stop|update|remove) ;; *) usage;; esac
+case $1 in start|key|pair|stop|update|remove) ;; *) usage;; esac
 case ${DOWNLOADS:-/} in *:*|[!/]*) die "DOWNLOADS must be a full path that starts with / and has no colon in it.";; esac
 case ${MEMORY:-1g} in *[mg]) m=${MEMORY:-1g} m=${m%?};; *) m='';; esac
 case $m in ''|0*|*[!0-9]*) die "MEMORY must be a number with m or g behind it, such as 3g.";; esac
+case ${PAIR_MINUTES:-10} in unlimited) ;; *[!0-9]*|???????*) die "PAIR_MINUTES must be a number, or unlimited.";; esac
 docker info >/dev/null 2>&1 || die "Docker doesn't answer. Is it running? On Linux you may need sudo: sudo sh $0 $*"
 
 case $1 in
 start)
-	if ! exists; then create "${2:-}" "${DOWNLOADS:-}" "${MEMORY:-}"
+	if ! exists; then create "${2:-}" "${DOWNLOADS:-}" "${MEMORY:-}" "${PAIR_MINUTES:-}"
 	elif [ -n "${DOWNLOADS:-}" ] && [ "$DOWNLOADS" != "$(saves)" ]; then
 		die "The container $name exists already, with other downloads. Remove it first, which closes your pages: docker rm -f $name"
 	elif [ $# = 2 ] && other=$(listens) && [ "$other" != "$2" ]; then
 		die "The container $name exists already, and listens on ${other:-all addresses}. Remove it first: docker rm -f $name"
+	elif [ -n "${PAIR_MINUTES:-}" ] && [ "$PAIR_MINUTES" != "$(pair_minutes)" ]; then
+		die "The container $name exists already, with another PAIR_MINUTES. Remove it first, which closes your pages: docker rm -f $name"
 	else
 		[ -z "${MEMORY:-}" ] || docker update --memory "$MEMORY" --memory-swap "$MEMORY" "$name" >/dev/null
 		docker start "$name" >/dev/null
@@ -104,21 +112,23 @@ start)
 	show;;
 key)
 	docker exec "$name" show-key;;
+pair)
+	docker exec "$name" pair;;
 stop)
 	docker stop "$name" >/dev/null; echo "Stopped.";;
 update)
 	not_compose "docker compose pull, then docker compose up -d"
 	docker pull "$image"
-	old='' at='' downloads='' memory=''
+	old='' at='' downloads='' memory='' minutes=''
 	if exists; then
-		old=$(about '{{.Image}}') at=$(listens) downloads=$(saves) memory=$(memory)
+		old=$(about '{{.Image}}') at=$(listens) downloads=$(saves) memory=$(memory) minutes=$(pair_minutes)
 		[ "$memory" != 0 ] || memory=''
 		if [ "$old" = "$(docker image inspect -f '{{.Id}}' "$image")" ]; then
 			docker start "$name" >/dev/null; echo "You have the newest version."; exit
 		fi
 		docker rm -f "$name" >/dev/null
 	fi
-	create "$at" "${DOWNLOADS:-$downloads}" "${MEMORY:-$memory}"
+	create "$at" "${DOWNLOADS:-$downloads}" "${MEMORY:-$memory}" "${PAIR_MINUTES:-$minutes}"
 	[ -z "$old" ] || docker image rm "$old" >/dev/null 2>&1 || true
 	show;;
 remove)

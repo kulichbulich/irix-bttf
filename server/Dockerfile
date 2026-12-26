@@ -1,18 +1,24 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 littlejackal
-# Debian's VNC server with our patches. The first build takes several minutes.
+# The VNC server: TigerVNC with our changes, built with Debian's X server source, so that it gets Debian's
+# security fixes for that. The first build takes several minutes.
 FROM debian:13-slim AS vnc
 RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources \
  && apt-get update \
- && apt-get install -y --no-install-recommends build-essential fakeroot \
- && apt-get build-dep -y tigervnc \
- && mkdir /build && cd /build && apt-get source tigervnc
-COPY tigervnc /patches
-RUN cd /build/tigervnc-*/ && cat /patches/*.patch | patch -p1 \
- && DEB_BUILD_OPTIONS="nocheck parallel=$(nproc)" debian/rules build \
- && strip -o /Xtigervnc obj-*/unix/xserver/hw/vnc/Xvnc \
- && { echo "tigervnc $(dpkg-parsechangelog -S Version)"; \
-	dpkg-query -W -f '${source:Package} ${source:Version}\n' xorg-server-source; } > /vnc-sources
+ && apt-get install -y --no-install-recommends build-essential autoconf automake cmake libtool xorg-server-source \
+	libgbm-dev libgnutls28-dev libjpeg-dev libpam0g-dev libxdamage-dev libxfixes-dev libxrandr-dev libxtst-dev zlib1g-dev \
+ && apt-get build-dep -y --no-install-recommends xorg-server
+COPY tigervnc /build/tigervnc
+COPY build-tigervnc /build/
+RUN /build/build-tigervnc /build/tigervnc /Xtigervnc \
+ && dpkg-query -W -f '${source:Package} ${source:Version}\n' xorg-server-source > /vnc-sources
+
+# The encrypted connection's end in the container.
+FROM debian:13-slim AS gate
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev
+COPY secure /secure
+RUN cd /secure && gcc -O2 -Wall -Wextra -fPIE -pie -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,relro,-z,now \
+	-Imonocypher -s -o /bttf-gate gate.c secure.c cipher.c monocypher/monocypher.c
 
 # The locale that start-chromium uses.
 FROM debian:13-slim AS locale
@@ -45,12 +51,16 @@ RUN apt-get update \
 	/etc/xdg/openbox/rc.xml
 COPY --from=locale /gv_GB.UTF-8 /usr/lib/locale/gv_GB.UTF-8
 COPY --from=vnc /Xtigervnc /usr/bin/Xtigervnc
-# The source packages it was built from, for package/image.
+COPY --from=gate /bttf-gate /usr/local/bin/bttf-gate
+# The Debian source package it was built with, for package/image.
 COPY --from=vnc /vnc-sources /usr/local/share/vnc-sources
-COPY announce-title apply-palette close-windows irix-theme mirror-window pick-position \
-	serve-client show-browser show-key start start-chromium /usr/local/bin/
+COPY announce-title apply-palette close-windows irix-theme mirror-window pair pick-position \
+	serve-client show-browser show-key start start-chromium watch-sites /usr/local/bin/
 COPY key-words /usr/local/share/key-words
 COPY one-window /usr/local/share/one-window
+# Its ID comes from this path, and open-sites-host.json has it: see watch-sites.
+COPY open-sites /usr/local/share/open-sites
+COPY open-sites-host.json /etc/chromium/native-messaging-hosts/bttf.sites.json
 # See COMPROMISES.md for the reasons.
 COPY policies.json /etc/chromium/policies/managed/bttf.json
 COPY palettes/default.palette /etc/irix-theme/palette

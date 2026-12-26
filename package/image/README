@@ -5,8 +5,9 @@ This image holds:
   - Programs and fonts from Debian 13, Chromium among them, unchanged. Each
     one's licence is in /usr/share/doc/PACKAGE/copyright, and the full texts
     of the common licences are in /usr/share/common-licenses.
-  - The TigerVNC server, /usr/bin/Xtigervnc, changed by us and built from
-    Debian's source. GNU General Public License, version 2 or later.
+  - The TigerVNC server, /usr/bin/Xtigervnc, changed by us and built
+    with Debian's X server source. GNU General Public License, version 2 or
+    later.
   - /usr/local/share/key-words, from the EFF's large word list for
     passphrases, without its four words that have a hyphen. By the
     Electronic Frontier Foundation, Creative Commons Attribution 4.0:

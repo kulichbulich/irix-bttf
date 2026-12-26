@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the client on a Mac, to try it in XQuartz. For testing only: it isn't a release.
 # usage: tests/client/build-mac.sh VIEWER OUT
-#   VIEWER is the folder "tuned" that client/viewer/fetch.sh made. OUT is a new folder.
+#   VIEWER is the folder "tuned" that client/viewer/layout.sh made. OUT is a new folder.
 # Needs XQuartz, and: brew install openmotif jpeg-turbo
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 littlejackal
@@ -19,6 +19,7 @@ for f in "$@" ../libvncauth/*.c; do
 	cc -std=gnu89 -fcommon -w -Wno-incompatible-function-pointer-types -O1 -DMITSHM -DBTTF_CLIENT -Dmain=viewer_main -I../include -I../libvncauth -I. -I"$brew/include" \
 		-c "$f" -o "$out/part/$(basename "$f" .c).o"
 done
-cc -std=gnu89 -O1 -Wall -Wno-deprecated-declarations -I"$brew/include" -o "$out/bttf" "$root"/client/*.c "$out"/part/*.o \
+for f in secure cipher monocypher/monocypher; do cc -O2 -w -I"$root/server/secure/monocypher" -c "$root/server/secure/$f.c" -o "$out/part/$(basename $f).o"; done
+cc -std=gnu89 -O1 -Wall -I"$root/server/secure" -Wno-deprecated-declarations -I"$brew/include" -o "$out/bttf" "$root"/client/*.c "$out"/part/*.o \
 	-L"$brew/lib" -lXm -lXmu -lXt -lXext -lX11 -ljpeg -lz -lm
 echo "Built $out/bttf"
