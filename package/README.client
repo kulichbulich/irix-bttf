@@ -11,15 +11,16 @@ This shows a current Chromium in a window on your SGI. It has two halves:
 This is an early test version. Please expect problems, and report them.
 
 
-READ THIS FIRST: IT IS NOT ENCRYPTED
-------------------------------------
+READ THIS FIRST: NOBODY HAS AUDITED THE ENCRYPTION
+--------------------------------------------------
 
-The picture and everything you type cross your network unencrypted. Anyone
-on that network can read along.
+The connection is encrypted. Claude, an AI, wrote most of the encryption from
+scratch, following the published ChaCha20-Poly1305 specification. It does not
+come from a library that experts have checked. AI makes mistakes, and in
+encryption they are easy to miss.
 
   - Use it only on a home network that you trust. Never over the internet.
-  - Do not type passwords into it, and do not use it for banking, mail or
-    anything else that is sensitive.
+  - Do not use it for banking or anything else that is sensitive.
 
 
 WHAT YOU NEED
@@ -74,7 +75,8 @@ and in a shell, in the folder where you saved it:
     sh bttf-server.sh start
 
 On Linux you may need "sudo" in front. It downloads and starts the server,
-and then shows an address and a key. You need both in step 2.
+and then shows an address and a key. For 10 minutes, the first SGI that
+connects gets the key by itself, and you need only the address in step 2.
 
 
 STEP 2: SET UP THE CLIENT ON THE SGI
@@ -99,14 +101,19 @@ Log in to the desktop as yourself, not as root, and open a shell.
 
         ./bttf
 
-    The first time, it opens the settings. Type the address and the key
-    from step 1, each in its field. To see the key while you type it, turn
-    on Show next to it. Click Apply, which saves them, and then close the
-    window. They are in the file .bttf-client in your home folder, which
-    only you can read.
+    The first time, it opens the settings. Type the address from step 1,
+    click Apply, which saves it, and then close the window. If the 10
+    minutes are over, type the key too. To see it while you type, turn on
+    Show next to it. The settings and the key are in the file .bttf-client
+    in your home folder, which only you can read.
 
- 4. Next, it warns that the network is not encrypted. Choose Continue if you
-    accept that. The browser can take half a minute to open.
+ 4. The browser can take half a minute to open. The black padlock at the
+    bottom says that the picture is encrypted on its way from the server.
+    A red, open one says that it is not. The switch at the far left turns
+    this Display Encryption on and off. It is separate from a website's
+    https. The button beside the switch adds the site that is open to a
+    list of sites that are always encrypted, also while the switch is off.
+    Options > Display Encryption > Enforcement shows the list.
 
 
 USING IT
@@ -191,7 +198,7 @@ Never send the key.
 KNOWN LIMITS
 ------------
 
-  - Nothing is encrypted. See the top of this file.
+  - Nobody has audited the encryption. See the top of this file.
   - There is no sound.
   - Video plays in full only on fast SGIs.
   - There is no WebGL, so many games and 3D maps do not work.
@@ -226,6 +233,17 @@ server"
 "The server refused: The key or the message was not accepted."
     The key is wrong. Choose Exit, and enter it again with
         ./bttf -settings
+
+"The time to get this server's key by itself is over."
+    On the server's PC or Mac, run "sh bttf-server.sh pair" and try again
+    within 10 minutes. Or type the key in the settings.
+
+"Another computer already has this server's key."
+    If that is another SGI of yours, do the same. If you don't know it,
+    somebody else on your network was first. Make a new key on the PC or
+    Mac, which locks them out, and then try again:
+        sh bttf-server.sh remove
+        sh bttf-server.sh start
 
 gunzip or tar reports an error
     Copy the package again. With ftp, type "binary" first.

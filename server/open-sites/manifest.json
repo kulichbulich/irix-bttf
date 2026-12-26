@@ -1,0 +1,7 @@
+{
+ "manifest_version": 3, "name": "Open sites", "version": "1",
+ "description": "Tells the server which sites are open, for the user's list of sites that are always encrypted.",
+ "permissions": ["tabs", "webNavigation", "webRequest", "nativeMessaging"],
+ "host_permissions": ["<all_urls>"],
+ "background": {"service_worker": "open-sites.js"}
+}

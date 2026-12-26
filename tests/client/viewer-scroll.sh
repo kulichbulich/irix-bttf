@@ -1,7 +1,7 @@
 #!/bin/sh
 # Checks without an SGI that the picture stays exact through fast random scrolling, while other windows move over it.
 # The viewer lets X move the picture, and X can't move what is covered.
-# usage: [TURNS=N] tests/client/viewer-scroll.sh BUILD [XTIGERVNC]     (BUILD made by client/viewer/fetch.sh; needs the image from tests/client/viewer-title.sh)
+# usage: [TURNS=N] tests/client/viewer-scroll.sh BUILD [XTIGERVNC]     (BUILD made by client/viewer/layout.sh; needs the image from tests/client/viewer-title.sh)
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 littlejackal
 set -eu

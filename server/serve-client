@@ -8,11 +8,12 @@ usage: serve-client [--check] VNC_PASSWORD_FILE [CHROMIUM_ARGS...]
 The key is on standard input, a file that only root may open. This program and
 the browser run as another user, so the browser can't show the key.
 
-One TCP connection per launch, on port 5902:
+It listens inside the container only. bttf-gate (secure/gate.c) has the open port, 5902, and passes on
+what clients with the key send over its encrypted connection. One connection per launch, inside that one:
 
-    server: WHISPERER 2 NONCE      2 is the PROTOCOL below
+    server: WHISPERER 3 NONCE      3 is the PROTOCOL below
     client: MAC LENGTH             MAC = HMAC-SHA256(key, "settings " NONCE "\\n" BODY)
-            BODY                   "Name: value" lines, at most 4 KB
+            BODY                   "Name: value" lines, at most 32 KB
     server: OK WIDTHxHEIGHT        or: NO reason
 
 "Launch: ID" names a launch. When the user closes the window, the client sends
@@ -20,11 +21,14 @@ One TCP connection per launch, on port 5902:
 taken over. The answer is then "OK closed". A client that only disappears leaves
 the browser running, so a broken connection loses no pages.
 
+"Enforced: PATTERN" lines are the sites that are always encrypted: see watch-sites. "Update: ID" with such lines
+changes them while that launch is open. The answer is then "OK updated".
+
 The key itself never crosses the network. Both sides then work out a VNC
 password from the key and the nonce. It works for one minute, long enough for
 the client to open the viewer. Unknown settings are ignored and bad ones fall
-back to defaults. Raise PROTOCOL, here and in client/bttf-client.c, when an older
-client or server no longer does its job with the new one. The client compares the
+back to defaults. Raise PROTOCOL, here, in secure/gate.c and in
+client/bttf-client.c, when an older client or server no longer does its job with the new one. The client compares the
 two and tells the user which half to update.
 
 Everything in BODY is untrusted, even after the MAC matched. Only numbers,
@@ -34,6 +38,8 @@ import base64
 import ctypes
 import hashlib
 import hmac
+import importlib.machinery
+import importlib.util
 import os
 import re
 import secrets
@@ -44,9 +50,9 @@ import threading
 import time
 from pathlib import Path
 
-PORT = 5902
-PROTOCOL = 2  # 2: the browser closes with its window.
-MAX_BODY = 4096
+ADDRESS = ("127.0.0.1", 5903)
+PROTOCOL = 3  # 2: the browser closes with its window. 3: encrypted.
+MAX_BODY = 32768
 RECEIVE_SECONDS = 5
 PASSWORD_SECONDS = int(os.environ.get("PASSWORD_SECONDS", "60"))
 MIN_KEY = 11  # The shortest that "start" makes: three words of three letters.
@@ -61,6 +67,12 @@ COLOURS = ("BasicBackground", "TextForeground", "TextFieldBackground",
            "TextSelectedBackground", "TextSelectedForeground",
            "ScrollBarTroughColor", "ScrollBarControlBackground", "ButtonBackground")
 FONTS = {"helvetica": "Nimbus Sans", "times": "Nimbus Roman", "courier": "Nimbus Mono PS"}
+
+
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("watch_sites", str(Path(os.path.realpath(__file__)).parent / "watch-sites"))
+sites = importlib.util.module_from_spec(importlib.util.spec_from_loader("watch_sites", loader))
+loader.exec_module(sites)
 
 
 def log(message):
@@ -111,8 +123,14 @@ def parse_settings(body):
     return size, "".join(f"{k}: {v}\n" for k, v in sorted(palette.items())), may_restart, name_bttf
 
 
+def parse_enforced(body):
+    """Return the patterns of the sites that are always encrypted."""
+    lines = body.decode("ascii", "replace").split("\n")
+    return sites.good_patterns([v.strip().lower() for n, _, v in (line.partition(":") for line in lines) if n == "Enforced"])
+
+
 def parse_name(body, setting):
-    """Return the launch that "Launch" or "Close" names, or None."""
+    """Return the launch that "Launch", "Close" or "Update" names, or None."""
     m = re.search(rf"^{setting}: ([0-9a-f]{{1,32}})$", body.decode("ascii", "replace"), re.ASCII | re.M)
     return m and m[1]
 
@@ -136,7 +154,7 @@ def receive(conn, key, nonce):
         if len(head) > 80:
             return None
         head += more(1)
-    m = re.fullmatch(rb"([0-9a-f]{64}) (\d{1,4})\n", head)
+    m = re.fullmatch(rb"([0-9a-f]{64}) (\d{1,5})\n", head)
     if not m or int(m[2]) > MAX_BODY:
         return None
     body = b""
@@ -260,6 +278,14 @@ class Browser:
             if self.process and self.process.poll() is None:
                 self.stop()
 
+    def update(self, launch, patterns):
+        """The user changed the list of sites while the window of this launch is open."""
+        with self.lock:
+            if launch != self.opened_by:
+                return False
+            sites.write_list(patterns)
+            return True
+
     def ensure_running(self, may_restart=True):
         args = self.args
         if self.process and self.process.poll() is None:
@@ -301,6 +327,7 @@ class Browser:
         with self.lock:
             self.name_bttf = name_bttf
             self.opened_by = parse_name(body, "Launch")
+            sites.write_list(parse_enforced(body))  # Before there is anything to see.
             self.lock_out()  # The last launch's password, if its minute isn't over.
             self.disconnect()
             # A wrong size or colour must not keep the browser from opening.
@@ -335,6 +362,11 @@ def handle(conn, peer, key, browser, slots):
                 conn.sendall(b"OK closed\n")
                 log(f"closed for {peer}")
                 return
+            updating = parse_name(body, "Update")
+            if updating:
+                done = browser.update(updating, parse_enforced(body))
+                conn.sendall(b"OK updated\n" if done else b"NO Another window has taken over.\n")
+                return
             try:
                 size = browser.prepare(body, vnc_password(key, nonce))
             except (OSError, subprocess.SubprocessError, RuntimeError) as e:
@@ -368,8 +400,8 @@ def main():
     os.dup2(os.open(os.devnull, os.O_RDONLY), 0)  # Don't pass the key on.
     browser = Browser(password_file, args[1:])
     slots = threading.BoundedSemaphore(8)
-    server = socket.create_server(("", PORT))
-    log(f"waiting for the client on port {PORT}")
+    server = socket.create_server(ADDRESS)
+    log("ready for the client")
     while True:
         conn, address = server.accept()
         if slots.acquire(blocking=False):

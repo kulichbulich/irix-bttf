@@ -109,7 +109,7 @@ jobs:
           [ -z "$found" ] || { echo "$found"; exit 1; }
       - name: Open the browser from a stand-in for the SGI
         run: |
-          client/viewer/fetch.sh "$RUNNER_TEMP/viewer"
+          client/viewer/layout.sh "$RUNNER_TEMP/viewer"
           sudo NO_BUILD=1 IMAGE="$IMAGE" tests/client/launch.sh "$RUNNER_TEMP/viewer"
 
   # The only job that can write to the registry.

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Checks without an SGI that the patched viewer shows one pointer, in the browser's shape, with no dot on top.
-# usage: tests/client/viewer-pointer.sh BUILD [XTIGERVNC]     (BUILD made by client/viewer/fetch.sh; needs the image from tests/client/viewer-title.sh)
+# usage: tests/client/viewer-pointer.sh BUILD [XTIGERVNC]     (BUILD made by client/viewer/layout.sh; needs the image from tests/client/viewer-title.sh)
 set -eu
 build=$(cd "$1" && pwd); server=${2:+-v $(realpath "$2"):/usr/bin/Xtigervnc:ro}; cd "$(dirname "$0")/../.."
 # shellcheck disable=SC2086

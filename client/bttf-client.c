@@ -8,9 +8,10 @@
  *        bttf -colours              show the colours and font it would send
  *
  * It reads the desktop's colours, sends them with a window size to the
- * server's settings port, and starts the VNC viewer when the browser is
- * ready. server/serve-client describes the messages. The settings are in
- * ~/.bttf-client, which only its owner may read.
+ * server, and starts the VNC viewer when the browser is ready. Both talk to
+ * the server over the encrypted connection that server/secure/secure.c
+ * describes. server/serve-client describes the messages inside it. The
+ * settings are in ~/.bttf-client, which only its owner may read.
  *
  * One program holds all the parts, and starts itself again for each of them.
  * So the picture can't hold up the menus, and a viewer that stops with an error
@@ -19,6 +20,7 @@
  *   bttf                            the window with the menus (window.c)
  *     -into WINDOW SIZE             connects, for that window
  *     -close LAUNCH                 closes the browser of that window
+ *     -update LAUNCH                sends it the changed list of sites that are always encrypted
  *       -viewer ...                 draws in it (viewer/embedded.c)
  *     -settings                     the settings window (settings.c)
  *
@@ -48,6 +50,7 @@
 #include <unistd.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include "secure.h"
 
 #ifndef SCHEMES
 #define SCHEMES "/usr/lib/X11/schemes"
@@ -56,14 +59,14 @@
 #define XCONFIRM "/usr/bin/X11/xconfirm"        /* IRIX's own dialog box */
 #endif
 #define CONFIG ".bttf-client"
-#define DEFAULT_PORT 5902       /* the VNC port is the one before it */
-#define PROTOCOL 2              /* the same as in server/serve-client, which says when to raise it */
+#define DEFAULT_PORT 5902
+#define PROTOCOL 3              /* the same as in server/serve-client, which says when to raise it */
 #define CONNECT_SECONDS 10
 #define READY_SECONDS 60        /* the first start of the browser takes a while */
 #define LINE 512
 #define BARS 64                 /* about the height of the window's two bars */
 #define PATHLEN 1024
-#define BODY 4096
+#define BODY 32768              /* the same in server/serve-client. Most of it is for "enforced". */
 
 /* The other parts, each with a main() of its own. */
 extern int window_main(int argc, char **argv);
@@ -73,11 +76,21 @@ extern int viewer_main(int argc, char **argv);
 int window_main(int argc, char **argv) { fprintf(stderr, "window %s\n", argv[1]); return 0; }
 int settings_main(int argc, char **argv) { fprintf(stderr, "settings\n"); return 0; }
 int viewer_main(int argc, char **argv) { return 0; }
+int (*ViewerConnected)(int sock), (*ViewerRead)(int sock, char *out, int n), (*ViewerWrite)(int sock, char *data, int n);
+int (*ViewerEncrypt)(int sock, int how);
+void ReportEncryption(int how) { }
+#else
+extern int (*ViewerEncrypt)(int sock, int how);
+extern void ReportEncryption(int how);
+extern int (*ViewerConnected)(int sock), (*ViewerRead)(int sock, char *out, int n), (*ViewerWrite)(int sock, char *data, int n);
 #endif
 
 static char home[PATHLEN];
 static char host[256], key[256], size[32], last_size[32], max_size[32], viewer_option[32];
 static int port = DEFAULT_PORT, send_colours = 1, may_restart = 1, name_bttf = 1, warned = 0;
+static int encryption = SECURE_CHACHA20;        /* of the picture. What this side sends always is encrypted. */
+static char enforced[BODY - 4096];              /* the lines with sites that are always encrypted */
+static Secure *secure;
 static char *into = NULL;       /* the window that the picture goes in */
 
 /* ---- messages ---- */
@@ -331,10 +344,15 @@ static void read_config(void)
         else if (!strcmp(line, "Warned")) warned = !strcmp(v, "yes");
         else if (!strcmp(line, "Colours")) send_colours = strcmp(v, "no") != 0;
         else if (!strcmp(line, "Restart")) may_restart = strcmp(v, "no") != 0;
+        else if (!strcmp(line, "Encryption")) encryption = strcmp(v, "none") ? SECURE_CHACHA20 : SECURE_NONE;
+        else if (!strcmp(line, "Enforced")) {
+            if (v[0] && strlen(enforced) + strlen(v) + 12 < sizeof enforced)
+                sprintf(enforced + strlen(enforced), "Enforced: %s\n", v);
+        }
         else if (!strcmp(line, "NameBTTF")) name_bttf = strcmp(v, "no") != 0;
     }
     fclose(f);
-    if (!host[0] || host[0] == '-' || !key[0] || port < 2 || port > 65535)
+    if (!host[0] || host[0] == '-' || port < 2 || port > 65535)
         fail_setup("The settings are incomplete.");
 }
 
@@ -424,7 +442,7 @@ static void setup(char *where)
     if (!where[0] || where[0] == '-' || strlen(where) > 250 || port < 2 || port > 65535)
         fail("usage: bttf -setup HOST[:PORT]", NULL);
     if (tty) {
-        printf("Key (it is not shown): ");
+        printf("Key (it is not shown; press Enter to get it from a new server): ");
         fflush(stdout);
         tcgetattr(0, &before);
         signal(SIGINT, echo_again);
@@ -451,9 +469,6 @@ static void setup(char *where)
         fail("That key is too long. Nothing was saved.", NULL);
     for (i = strlen(key); i > 0 && blank(key[i - 1]); i--)
         key[i - 1] = 0;
-    if (!key[0])
-        fail("There is no key. Nothing was saved.", NULL);
-
     for (i = 0; key[i]; i++)
         if (key[i] < ' ' || key[i] > '~')
             fail("That key has a character that isn't plain ASCII. Nothing was saved.", NULL);
@@ -464,6 +479,8 @@ static void setup(char *where)
     save(lines, 0);
     config_path(path);
     printf("Saved in %s\n", path);
+    if (!key[0])
+        printf("There is no key. The first start asks the server for it.\n");
 }
 
 /* ---- the warning before the first start ---- */
@@ -472,9 +489,9 @@ static void setup(char *where)
 static int accepts_risk(void)
 {
     static const char dialog[] = XCONFIRM " -c -header BTTF -icon warning"
-        " -t 'What you see and type in this browser crosses the network unencrypted.'"
-        " -t 'Others on the network could read it or change it.'"
-        " -t 'Do not use it for passwords, banking or anything else sensitive.'"
+        " -t 'You turned Display Encryption off: what you see in this browser crosses the network unencrypted.'"
+        " -t 'Others on the network could read it or change it. What you type stays encrypted.'"
+        " -t 'Do not use it for banking, showing passwords or anything else sensitive.'"
         " -b Cancel -B Continue";
     char answer[LINE];
     int status;
@@ -494,17 +511,17 @@ static int accepts_risk(void)
     }
     if (!isatty(0) || !isatty(2))
         fail("Start it from a shell the first time, to read a warning.", NULL);
-    fprintf(stderr, "What you see and type in this browser crosses the network unencrypted.\n"
-            "Others on the network could read it or change it.\n"
-            "Do not use it for passwords, banking or anything else sensitive.\n"
+    fprintf(stderr, "You turned Display Encryption off: what you see in this browser crosses the network unencrypted.\n"
+            "Others on the network could read it or change it. What you type stays encrypted.\n"
+            "Do not use it for banking, showing passwords or anything else sensitive.\n"
             "Continue? (yes or no) ");
     return fgets(answer, sizeof answer, stdin) && !strcmp(answer, "yes\n");
 }
 
-/* Warn once for each user. The answer is kept with the settings. */
+/* Without encryption, warn once for each user. The answer is kept with the settings. */
 static void warn_once(void)
 {
-    if (warned)
+    if (warned || encryption != SECURE_NONE)
         return;
     if (!accepts_risk())
         exit(0);
@@ -699,14 +716,14 @@ static int dial(void)
     return fd;
 }
 
-/* Read one line within the time, without its end. Return 0 on failure. */
-static int read_line(int fd, char *line, int room, int seconds)
+/* Read one line within the time, without its end. Return 0 on failure. "s" is NULL before the encrypted part. */
+static int read_line(Secure *s, int fd, char *line, int room, int seconds)
 {
     int n = 0;
 
     alarm(seconds);
     while (n < room - 1) {
-        if (read(fd, line + n, 1) != 1)
+        if ((s ? secure_read(s, fd, line + n, 1) : read(fd, line + n, 1)) != 1)
             break;
         if (line[n] == '\n') {
             line[n] = 0;
@@ -733,34 +750,153 @@ static void check_protocol(int theirs)
              "bttf:   https://github.com/littlejackal/irix-bttf/releases", NULL);
 }
 
-static void send_settings(const char *body, char *password)
+/* Read a greeting, and return the server's one-time number in it: 32 hexadecimal digits. */
+static void read_greeting(Secure *s, int fd, char *nonce)
 {
-    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    char line[LINE], message[BODY + 100], nonce[40] = "";
-    unsigned char sum[32];
-    u32 bits;
-    int fd = dial(), i, n, sent = 0, protocol;
+    char line[LINE];
+    int protocol = 0;
 
-    if (!read_line(fd, line, sizeof line, CONNECT_SECONDS)
+    nonce[0] = 0;
+    if (!read_line(s, fd, line, sizeof line, CONNECT_SECONDS)
         || sscanf(line, "WHISPERER %4d %32[0-9a-f]", &protocol, nonce) < 1)
         fail("This is not the browser's settings port:", host);
     check_protocol(protocol);
     if (strlen(nonce) != 32)
         fail("This is not the browser's settings port:", host);
+}
+
+/* Start the encrypted connection, and say what it is for: 's' for the settings, 'v' for the picture, 0 to get the key. */
+static Secure *start_secure(int fd, char target)
+{
+    char nonce[40];
+    unsigned char bytes[SECURE_NONCE];
+    unsigned int v;
+    int i, why;
+    Secure *s;
+
+    read_greeting(NULL, fd, nonce);
+    for (i = 0; i < SECURE_NONCE; i++) {
+        sscanf(nonce + 2 * i, "%2x", &v);
+        bytes[i] = (unsigned char)v;
+    }
+    alarm(CONNECT_SECONDS);
+    s = secure_connect(fd, key, bytes, &why);
+    if (!s && why == SECURE_KEY)
+        fail("The server refused:", "The key or the message was not accepted.");
+    if (!s && why == SECURE_NO_RANDOM)
+        fail("This version of IRIX has no /dev/urandom, which encryption needs.", NULL);
+    if (!s || (target && secure_write(s, fd, &target, 1) != 1))
+        fail("The connection broke while sending to", host);
+    alarm(0);
+    return s;
+}
+
+/*
+ * There is no key yet, so ask the server for it. It gives it to the first SGI that connects, for some
+ * minutes after its start or after "pair", and only counts this as done once we have saved it.
+ */
+static void get_key(void)
+{
+    char line[LINE], text[LINE + 8];
+    int fd = dial(), i, n;
+    Secure *s = start_secure(fd, 0);
+
+    if (!read_line(s, fd, line, sizeof line, CONNECT_SECONDS))
+        fail("The connection broke while getting the key from", host);
+    if (!strcmp(line, "NO late"))
+        fail("The time to get this server's key by itself is over.\n"
+             "bttf:   On the server's PC or Mac, run this and try again:\n"
+             "bttf:   sh bttf-server.sh pair\n"
+             "bttf:   Or type its key in the settings.", NULL);
+    if (!strcmp(line, "NO paired"))
+        fail("Another computer already has this server's key.\n"
+             "bttf:   If it is yours, run this on the server's PC or Mac and try again:\n"
+             "bttf:   sh bttf-server.sh pair\n"
+             "bttf:   If you don't know it, make a new key: run it with remove, then with start.", NULL);
+    n = strlen(line);
+    for (i = 4; i < n && line[i] >= (i == 4 ? '!' : ' ') && line[i] <= '~'; i++)
+        ;
+    if (strncmp(line, "KEY ", 4) || n < 5 || i < n || n - 4 >= (int)sizeof key)
+        fail("The server sent no usable key:", host);
+    sprintf(text, "Key: %s\n", line + 4);
+    save(text, 1);
+    strcpy(key, line + 4);
+    alarm(CONNECT_SECONDS);
+    if (secure_write(s, fd, "y", 1) != 1)
+        fprintf(stderr, "bttf: The server may not know that this SGI has its key.\n");
+    alarm(0);
+    close(fd);
+    secure_free(s);
+}
+
+/* What the viewer (viewer/tightvnc/vncviewer/sockets.c) uses in place of read() and write() */
+static int viewer_connected(int fd)
+{
+    secure = start_secure(fd, 'v');
+    signal(SIGALRM, SIG_DFL);
+    return encryption == SECURE_CHACHA20 || secure_ask(secure, fd, encryption);
+}
+
+static int viewer_read(int fd, char *out, int n)
+{
+    int got = secure_read(secure, fd, out, n);
+
+    ReportEncryption(secure_mode(secure));
+    if (got < 0 && errno == EIO)
+        fprintf(stderr, "bttf: The connection was tampered with, or it broke.\n");
+    return got;
+}
+
+static int viewer_write(int fd, char *data, int n)
+{
+    return secure_write(secure, fd, data, n);
+}
+
+/* The user chose another encryption while the browser is open. */
+static int viewer_encrypt(int fd, int how)
+{
+    return how < SECURE_NONE || how > SECURE_CHACHA20 || secure_ask(secure, fd, how);
+}
+
+/* The key comes first on standard input, then the password that the viewer reads itself. */
+static int run_as_viewer(int argc, char **argv)
+{
+    int n = 0;
+
+    while (n < (int)sizeof key - 1 && read(0, key + n, 1) == 1 && key[n] != '\n')
+        n++;
+    key[n] = 0;
+    into = "";                          /* no dialogs: the window shows what went wrong */
+    copy(host, sizeof host, argv[argc - 1]);
+    if (getenv("BTTF_ENCRYPTION"))
+        encryption = atoi(getenv("BTTF_ENCRYPTION"));
+    ViewerConnected = viewer_connected;
+    ViewerRead = viewer_read;
+    ViewerWrite = viewer_write;
+    ViewerEncrypt = viewer_encrypt;
+    return viewer_main(argc, argv);
+}
+
+static void send_settings(const char *body, char *password)
+{
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    char line[LINE], message[BODY + 100], nonce[40];
+    unsigned char sum[32];
+    u32 bits;
+    int fd = dial(), i, n;
+    Secure *s = start_secure(fd, 's');
+
+    read_greeting(s, fd, nonce);
     mac("settings", nonce, body, sum);
     for (i = 0; i < 32; i++)
         sprintf(message + i * 2, "%02x", sum[i]);
     sprintf(message + 64, " %d\n%s", (int)strlen(body), body);
     n = strlen(message);
     alarm(CONNECT_SECONDS);
-    while (sent < n) {
-        i = write(fd, message + sent, n - sent);
-        if (i <= 0)
-            fail("The connection broke while sending to", host);
-        sent += i;
-    }
+    if (secure_write(s, fd, message, n) != n)
+        fail("The connection broke while sending to", host);
     alarm(0);
-    if (!read_line(fd, line, sizeof line, READY_SECONDS))
+    if (!read_line(s, fd, line, sizeof line, READY_SECONDS))
         fail("The browser did not get ready in time on", host);
     if (strncmp(line, "OK ", 3)) {
         for (i = 0; line[i]; i++)
@@ -769,6 +905,7 @@ static void send_settings(const char *body, char *password)
         fail("The server refused:", strncmp(line, "NO ", 3) ? "unknown answer" : line + 3);
     }
     close(fd);
+    secure_free(s);
 
     /* The first 48 bits of the MAC in base 64, as serve-client does it. */
     mac("vnc", nonce, "", sum);
@@ -779,15 +916,17 @@ static void send_settings(const char *body, char *password)
     password[8] = 0;
 }
 
-/* The password goes through a pipe, so that "ps" does not show it. */
+/* The key and the password go through a pipe, so that "ps" does not show them. */
 static void run_viewer(const char *path, const char *password)
 {
+    char line[LINE];
+    int fd;
     char server[300], *argv[20];
     int ends[2], n = 0, status;
     pid_t child = 0;
     time_t started = time(NULL);
 
-    sprintf(server, "%s::%d", host, port - 1);
+    sprintf(server, "%s::%d", host, port);
     argv[n++] = "bttf-viewer";
     argv[n++] = "-viewer";
     argv[n++] = "-title";
@@ -815,6 +954,8 @@ static void run_viewer(const char *path, const char *password)
         signal(SIGPIPE, SIG_DFL);
         if (!send_colours)
             putenv("BTTF_POINTER=");    /* keep the browser's own pointer too */
+        sprintf(line, "BTTF_ENCRYPTION=%d", encryption);
+        putenv(line);
         dup2(ends[0], 0);
         close(ends[0]);
         close(ends[1]);
@@ -822,6 +963,8 @@ static void run_viewer(const char *path, const char *password)
         _exit(127);
     }
     close(ends[0]);
+    write(ends[1], key, strlen(key));
+    write(ends[1], "\n", 1);
     write(ends[1], password, 8);
     write(ends[1], "\n", 1);
     close(ends[1]);
@@ -830,8 +973,14 @@ static void run_viewer(const char *path, const char *password)
     /* Later on, it also ends with an error when its window is closed. */
     if (WIFEXITED(status) && WEXITSTATUS(status) && time(NULL) - started < 10)
         fail("The viewer stopped with an error. Run bttf in a shell to see it.", NULL);
-    /* If the browser was closed, its machine still answers. If not, say so. */
-    close(dial());
+    /*
+     * If the browser was closed, the server still answers. If not, say so. A server that is stopping
+     * may still take connections, so wait for the greeting from inside.
+     */
+    fd = dial();
+    if (!read_line(start_secure(fd, 's'), fd, line, sizeof line, CONNECT_SECONDS))
+        fail("The server is gone:", host);
+    close(fd);
 }
 
 /* The first start: let the user fill in the settings, then go on. */
@@ -868,7 +1017,10 @@ int main(int argc, char **argv)
     /* The other parts see the rest of the command line, under their own name. */
     if (argc > 1 && !strcmp(argv[1], "-viewer")) {
         argv[1] = argv[0];
-        return viewer_main(argc - 1, argv + 1);
+        memset(&act, 0, sizeof act);
+        act.sa_handler = ring;
+        sigaction(SIGALRM, &act, NULL);
+        return run_as_viewer(argc - 1, argv + 1);
     }
     if (argc > 1 && !strcmp(argv[1], "-settings")) {
         argv[1] = "bttf-settings";
@@ -904,11 +1056,16 @@ int main(int argc, char **argv)
     }
     if (argc == 4 && !strcmp(argv[1], "-into"))
         into = argv[2];
-    else if (argc == 3 && !strcmp(argv[1], "-close") && strlen(argv[2]) <= 32) {
-        into = "";                      /* no window, and no dialogs: the user has left */
+    else if (argc == 3 && (!strcmp(argv[1], "-close") || !strcmp(argv[1], "-update")) && strlen(argv[2]) <= 32) {
+        into = "";                      /* no dialogs: the user has left, or the window shows it */
         check_sha();
         read_config();
-        sprintf(body, "Close: %s\n", argv[2]);
+        if (!key[0])
+            return 0;                   /* it never opened */
+        if (!strcmp(argv[1], "-close"))
+            sprintf(body, "Close: %s\n", argv[2]);
+        else
+            sprintf(body, "Update: %s\n%s", argv[2], enforced);
         send_settings(body, password);
         return 0;
     }
@@ -939,11 +1096,14 @@ int main(int argc, char **argv)
         args[6] = NULL;
         return window_main(label ? 6 : 5, args);
     }
+    if (!key[0])
+        get_key();
     copy(size, sizeof size, argv[3]);
     sprintf(body, "Size: %s\n%s%s", size, may_restart ? "" : "Restart: no\n",
             name_bttf ? "" : "NameBTTF: no\n");
     if ((launch = getenv("BTTF_LAUNCH")) && strlen(launch) <= 32)
         sprintf(body + strlen(body), "Launch: %s\n", launch);
+    strcat(body, enforced);
     if (send_colours)
         add_colours(body);
     send_settings(body, password);

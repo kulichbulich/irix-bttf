@@ -22,7 +22,7 @@ script or with Docker Compose:
 
 Both download the ready-made image. To use one address of the host only, put it
 after `start`, or in [compose.yaml](../server/compose.yaml). The key is in a volume, so it stays the
-same when its container is replaced. To bring your own key, mount a file that
+same when its container is replaced. The first SGI [gets it by itself](#pairing). To bring your own key, mount a file that
 only root can read at `/run/secrets/browser-key`.
 
 The browser opens DuckDuckGo. For another page, put its address after the image's name in `docker run`,
@@ -32,8 +32,8 @@ or in `command:` in compose.yaml.
 root for good, before it starts the browser or opens a port. Without that, a page
 address like `file:///var/lib/bttf-server/key` would show the key.
 
-**Trusted networks only.** The key never crosses the network, but the picture
-and your typing do, unencrypted. Don't type passwords into web pages yet.
+**Trusted networks only.** The connection is [encrypted](#display-encryption), but nobody
+has audited that.
 
 ## 2. Set up the SGI
 
@@ -42,13 +42,14 @@ and your typing do, unencrypted. Don't type passwords into web pages yet.
 [settings](#settings). In a shell, this does the same:
 
     ./bttf -setup HOST
-    Key (it is not shown):
+    Key (it is not shown; press Enter to get it from a new server):
 
-Type the key that `show-key` showed. It is saved in `~/.bttf-client`, which only
+For a new server, the address is enough: see [Pairing](#pairing). Otherwise type the key that
+`show-key` showed. It is saved in `~/.bttf-client`, which only
 you can read. From then on, run `bttf`.
 
-The first time, it warns that the network connection isn't encrypted. It opens the
-browser only if you choose Continue, and then doesn't ask again.
+If you turned [Display Encryption](#display-encryption) off, it warns about that the first time. It opens
+the browser only if you choose Continue, and then doesn't ask again.
 
 For an icon that you can double-click, run `install-icon`. It changes only your
 own desktop, needs no root, and `install-icon -remove` undoes it.
@@ -61,7 +62,12 @@ own desktop, needs no root, and `install-icon -remove` undoes it.
 - The status bar shows the browser and the server that runs it (`Chromium @ HOST`),
   how much of its memory the server uses, updates per second, data rate, how pictures arrive (`Exact` or `JPEG`), and the
   picture's size and the display's depth. Its left side is for messages, such as
-  "Not connected". View > Status Bar hides it, and the choice is kept.
+  "Not connected". View > Status Bar hides it, and the choice is kept. A name over 30 letters is cut. In a
+  narrow window the fields on the right leave first, so that the padlock always shows.
+- The switch at its far left turns [Display Encryption](#display-encryption) on and off: green is on,
+  red is off. So does Options > Display Encryption > Display Encryption On. The button beside it, with a plus
+  sign and a shield, adds the open site to the
+  [sites that are always encrypted](#sites-that-are-always-encrypted).
 - At 80% of the server's memory the bar turns red, and a message suggests closing some tabs. It comes
   once, and again only after the use has been below 70%. Options > Memory Warning turns the message off.
   One huge page can fill the memory in seconds, before a warning helps. Linux then stops a page, and
@@ -87,6 +93,75 @@ Untested: IRIX 5.3 needs the o32 build, which `build-sgi.sh` makes too. It build
 and runs on IRIX 6.5. It may still need a stand-in for `__readenv_sigfpe`, which
 the 6.5 compiler adds and 5.3 may lack.
 
+## Pairing
+
+A new server gives its key to the first SGI that connects without one, for 10 minutes after the
+server starts. So you type only the server's address, and leave the key empty. Until an SGI has the key,
+each restart of the server gives another 10 minutes. A server that already had a key before this version
+counts as paired.
+
+For one more SGI, or when the time was over, run this on the server's machine, and then open the browser on
+the SGI within 10 minutes:
+
+    ./bttf-server.sh pair                 with the script
+    docker exec bttf-server pair          with Docker Compose
+
+`PAIR_MINUTES` changes the time, for example `PAIR_MINUTES=30 ./bttf-server.sh start` for a new server.
+With `unlimited` it waits until an SGI has paired, and `0` turns pairing off. Typing the key
+always works. A key of your own at `/run/secrets/browser-key` counts as paired from the start.
+
+**Known caveat: somebody else could connect first.** While the server waits, it gives the key to whoever
+asks first, and neither side can check who the other one is. The key is sent encrypted, so just listening
+doesn't reveal it. But someone else on your network could take it before you do, or place a
+machine in between. With `unlimited`, that lasts until an SGI has paired. If another computer was first, your
+SGI is refused and says so. Then make a new key, which locks the other one out:
+
+    ./bttf-server.sh remove               and then start it again
+    docker compose down --volumes         and then docker compose up -d
+
+If you don't trust your network that much, use `PAIR_MINUTES=0` and type the key.
+
+## Display Encryption
+
+This is the encryption between your SGI and the server. It is separate from a website's https, which
+Chromium does between the server and the website, whatever you choose here.
+
+**Claude, an AI, wrote most of the encryption from scratch, and nobody has audited it.** AI makes mistakes, and
+in encryption they are easy to miss. The cipher follows the published
+ChaCha20-Poly1305 specification, [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439). It isn't an audited
+library's. It is our own because it is much faster on an SGI. Each build compares its results with those of
+[Monocypher](https://monocypher.org), a published library. The key exchange (CPace) and the connection around
+it are Claude's too, with the mathematics from Monocypher.
+[server/secure/secure.c](../server/secure/secure.c) describes all of it.
+
+What you type is always encrypted. For the picture, Display Encryption in Options > Browser Settings has a choice, which
+also applies to a browser that is open:
+
+| Display Encryption | What it is | Padlock in the status bar |
+|---|---|---|
+| ChaCha20 | the usual one | locked |
+| None | the fastest. Others on your network could see your pages, and change what you see | open and red |
+
+### Sites that are always encrypted
+
+With None, you can still have the picture encrypted for some sites, such as your bank's. They are in the enforcement
+list. Options > Display Encryption > Enforcement has:
+
+- **Add Site**, for the site that is open. So does the button with the plus sign and the shield, next to the switch.
+  It offers the site alone, such as `www.example.com`, or `*.example.com`, which is `example.com` and everything
+  below it. You can change that before you click Add.
+- **Remove Site**, for the site that is open.
+- **Edit Enforcement List**, for all of them.
+
+While a listed site is open in any tab, everything is encrypted. The switch is on then, in paler colours, and a
+click does nothing. A shield after the padlock beside the server's name says the same. The server turns encryption on
+when Chromium starts to load such a site, before there is anything of it to see. About a second after the last one is
+gone, the switch counts again.
+
+- Only the address of the page itself counts. A listed site that is only a frame in another site's page isn't noticed.
+- What you type in the address box shows there before the site loads, so that part of the picture isn't encrypted yet.
+- The list is in the SGI's settings file and goes to the server each time. No site's name is written to a log.
+
 ## Settings
 
 Options > Browser Settings opens a window for them, and so does `bttf -settings`.
@@ -94,7 +169,8 @@ Options > Browser Settings opens a window for them, and so does `bttf -settings`
 ![The Browser Settings window](browser-settings.png)
 
 Apply saves the changes, and Cancel closes the window and forgets what was not applied. A
-saved key shows as `***-***-***`, whatever its length, and typing there replaces it. A
+saved key shows as `***-***-***`, whatever its length, and typing there replaces it. Emptying the field
+forgets the key, and the next start asks the server for [it](#pairing). A
 key with a `*` in it is not saved.
 Show, next to the key, lets you see the saved key, or a new one while you type it.
 
@@ -103,8 +179,10 @@ The client's settings are in `~/.bttf-client`, a plain text file:
 | Line | Needed | What it does |
 |---|---|---|
 | `Host: 10.0.0.5` | yes | name or address of the Docker host |
-| `Key: ...` | yes | the key, up to 255 characters. The server decides what is long enough |
-| `Port: 5902` | no | settings port. The viewer uses the one before it |
+| `Key: ...` | no | the key, up to 255 characters. The server decides what is long enough. Without it, the client asks the server for it, and writes this line itself: see [Pairing](#pairing) |
+| `Port: 5902` | no | the server's port |
+| `Encryption: none` | no | Display Encryption, how the picture is sent: `chacha20`, the default, or `none`. A running browser follows a change within a second. What you type is always encrypted |
+| `Enforced: *.example.com` | no | a [site that is always encrypted](#sites-that-are-always-encrypted). One line for each, 100 at most |
 | `Size: 1024x768` | no | the size the window opens with, 640x480 to 2560x2048, or `last` for the size it had before. Without it: 1280x960. It is always less on a smaller screen, and never more than `MaxSize` |
 | `MaxSize: 1024x768` | no | the largest size of the window, or `none` for no limit. Without it: 1280x960, or less on a smaller screen |
 | `LastSize: 1200x900` | no | the size the window had when it closed. The client writes this line itself |
@@ -147,25 +225,25 @@ Use `-setup HOST:PORT` for a server on other ports.
 
 ## How it is protected
 
-- The client proves that it has the key by signing a one-time number from the
-  server together with its settings.
+- Both sides prove that they know the key before anything else is sent, without
+  sending it. So the client also knows that it reached the right server. The exception is
+  [pairing](#pairing), when the server gives an SGI the key.
+- Everything after that is [encrypted](#display-encryption), with new keys for each connection.
 - Each start makes a new VNC password from the key and that number. It works for
   one minute.
-- The server's own key is three random words, so that it is easy to type. Somebody
-  who records a start on your network can find it by trying all combinations. For
-  a stronger one, mount your own at `/run/secrets/browser-key`, with at least 11
-  characters.
+- The server's own key is three random words, so that it is easy to type. A recording
+  of your network gives nothing to try combinations against. Somebody can only
+  try them on the server, one for each connection. For a stronger one, mount your own at
+  `/run/secrets/browser-key`, with at least 11 characters.
 - The server accepts only `#rrggbb` colours, three font families and sizes
-  within limits. It refuses messages over 4 KB and never puts the client's
+  within limits. It refuses messages over 32 KB and never puts the client's
   text into a command or style sheet.
 - The browser runs as another user than the one that can read the key.
-- The client can't check that it reached the right machine. Another machine that
-  takes over the server's address could show a fake browser, or read along.
 - Opening the browser a second time moves it to the new window.
 
 ## Scrolling
 
-The image builds Debian's TigerVNC server with [a patch](../server/tigervnc/) that
+The image has [our own version of TigerVNC's server](../server/tigervnc/ORIGINALS.md), which
 notices when part of the page moved up or down. The SGI then moves the pixels it
 already has, and only the new strip crosses the network. To turn it off, add
 `-ScrollDetection=0` to the `Xvnc` command in [server/start](../server/start).

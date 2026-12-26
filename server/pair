@@ -1,0 +1,21 @@
+#!/bin/sh
+# Let one SGI without the key connect, and get the key: docker exec bttf-server pair
+# "pair status" only says whether that is possible now. The time limit is PAIR_MINUTES, 10 if it isn't set.
+# A new server starts this way. bttf-gate reads the file "paired" and closes it again: see secure/gate.c.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 littlejackal
+set -eu
+state=/var/lib/bttf-server/paired
+minutes=${PAIR_MINUTES:-10}
+case $minutes in unlimited) ;; ''|*[!0-9]*) minutes=10;; esac
+[ -e "$state" ] || { echo "The server isn't ready yet. See: docker logs bttf-server" >&2; exit 1; }
+if [ "${1:-}" != status ]; then
+	[ "$minutes" != 0 ] || { echo "PAIR_MINUTES=0 turned this off." >&2; exit 1; }
+	echo open > "$state"
+fi
+case $(cat "$state") in ''|open) ;; *) exit 0;; esac
+if [ "$minutes" = unlimited ]; then
+	echo "The next SGI that connects without a key gets it by itself. There is no time limit."
+elif left=$((minutes * 60 - $(date +%s) + $(stat -c %Y "$state"))) && [ "$left" -gt 0 ]; then
+	echo "The next SGI that connects without a key gets it by itself, in the next $(((left + 59) / 60)) minutes."
+fi

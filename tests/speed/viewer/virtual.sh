@@ -1,7 +1,7 @@
 #!/bin/bash
 # Measures scrolling and video on virtual displays, without an SGI, and checks that the picture ends up exact.
 # usage: tests/speed/viewer/virtual.sh BUILD [scroll|video] [MBIT] [XVNC_OPTION...]
-# BUILD is made by client/viewer/fetch.sh. Needs root (for the speed cap) and the viewer-title image from tests/client/viewer-title.sh.
+# BUILD is made by client/viewer/layout.sh. Needs root (for the speed cap) and the viewer-title image from tests/client/viewer-title.sh.
 # Set EXACT=1 to turn JPEG off in the viewer, PAGE=URL to scroll another page.
 set -eu
 build=$(cd "$1" && pwd); test=${2:-scroll}; mbit=${3:-}; shift $(($# < 3 ? $# : 3)); cd "$(dirname "$0")/../../.."

@@ -14,16 +14,22 @@ if [ -n "$target" ] && [ "$(id -u)" = 0 ]; then
 	echo "start: leave out \"--user root\" when DISPLAY is set, it is only for the client" >&2
 	exit 1
 elif [ "$(id -u)" = 0 ]; then
+	# "paired" tells bttf-gate whether an SGI may get the key by itself. Empty: nobody has the key yet. See "pair".
+	state=/var/lib/bttf-server/paired
 	if [ ! -e "$key" ]; then
 		key=/var/lib/bttf-server/key
 		if [ ! -s "$key" ]; then
-			# Three words, easy to type on the SGI. Not much against a listener
-			# who tries them all, but this is for private networks only.
+			# Three words, easy to type on the SGI. A listener can't try them all: see secure/secure.c.
 			(umask 077; shuf -n 3 --random-source=/dev/urandom /usr/local/share/key-words | paste -sd - > "$key.new")
 			[ "$(tr -cd - < "$key.new")" = -- ] || { echo "start: could not make a key" >&2; exit 1; }
+			(umask 077; : > "$state")
 			mv "$key.new" "$key"
 		fi
 		echo "start: to see the key for the SGI: docker exec bttf-server show-key"
+		# A server from before "pair" has a key that somebody uses.
+		if [ -e "$state" ]; then [ -s "$state" ] || touch "$state"; else (umask 077; echo paired > "$state"); fi
+	else	# Whoever brings a key has it already.
+		[ -s "$state" ] || (umask 077; echo paired > "$state")
 	fi
 	# Downloads can be a folder of the host. Docker makes a missing one for root alone, so open
 	# that up, as /tmp is. One that holds files, or is somebody's, is left as it is.
@@ -32,10 +38,10 @@ elif [ "$(id -u)" = 0 ]; then
 		if [ "$(stat -c %u "$downloads")" = 0 ] && [ -z "$(ls -A "$downloads")" ]; then chmod 1777 "$downloads"
 		else echo "start: the browser can't save in the downloads folder: user $(id -u browser) may not write there" >&2; fi
 	fi
-	# Only root may read the key. Open it, then carry on as the browser's user.
+	# Only root may read the key and write "paired". Open them, then carry on as the browser's user.
 	export HOME=/home/browser KEY_IS_OPEN=1
 	exec setpriv --reuid=browser --regid=browser --init-groups --inh-caps=-all \
-		--bounding-set=-all --no-new-privs "$0" "$@" < "$key"
+		--bounding-set=-all --no-new-privs "$0" "$@" < "$key" 4<> "$state"
 elif [ -z "$target" ] && [ -z "${KEY_IS_OPEN:-}" ]; then
 	echo "start: set DISPLAY to an X display, or use \"docker run --user root\" for the client, to read its key" >&2
 	exit 1
@@ -48,12 +54,13 @@ rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 "$HOME/.config/irix-look/xsettingsd.pid"
 if [ -n "$target" ]; then
 	access="-localhost -SecurityTypes None"
 else
-	serve-client --check "$password"
-	access="-localhost=0 -SecurityTypes VncAuth -PasswordFile $password"
+	serve-client --check "$password" 4>&-
+	# bttf-gate lets clients in, so all of them come from this machine: don't shut that out after a few tries.
+	access="-localhost -UseBlacklist=0 -SecurityTypes VncAuth -PasswordFile $password"
 fi
 # shellcheck disable=SC2086
 Xvnc :1 -geometry "${GEOMETRY:-1280x960}" -depth 24 $access \
-	-AlwaysShared -FrameRate 60 -CompareFB 1 &
+	-AlwaysShared -FrameRate 60 -CompareFB 1 4>&- &
 display=$!
 until xdpyinfo >/dev/null 2>&1; do
 	if ! kill -0 "$display" 2>/dev/null; then
@@ -62,7 +69,13 @@ until xdpyinfo >/dev/null 2>&1; do
 	fi
 	sleep 0.2
 done
-openbox &
+openbox 4>&- &
+
+# For watch-sites. The list is the client's, and stays when the container restarts.
+sites=$HOME/.config/bttf-sites
+mkdir -p "$sites"
+if [ -s "$sites/list" ]; then printf 1; else printf 0; fi > "$sites/now"
+rm -f "$sites/front"
 
 # The page to open with, unless the command names one.
 page=https://duckduckgo.com/
@@ -70,8 +83,12 @@ for a in "$@"; do case $a in -*) ;; *) page=;; esac; done
 [ -z "$page" ] || set -- "$@" "$page"
 
 if [ -z "$target" ]; then
-	announce-title :1 &
-	exec serve-client "$password" "$@"
+	announce-title :1 4>&- &
+	# The open port, and the only program that keeps "paired" open. If it ends, so does the container: "$$" is serve-client then.
+	exec 3<&0
+	{ bttf-gate <&3; echo "start: bttf-gate has stopped" >&2; kill $$; } &
+	exec 3<&-
+	exec serve-client "$password" "$@" 4>&-
 fi
 apply-palette || echo "start: could not apply the palette" >&2
 start-chromium "$@" &

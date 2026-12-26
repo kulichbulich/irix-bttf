@@ -9,9 +9,11 @@ The VNC server passes each new name to viewers that ask for it, and
 client/viewer/tuned.patch shows it as the window's title.
 
 In front of the title goes how much of its memory the server uses, in percent, and how
-many programs Linux has stopped for lack of it, as "\\x01PERCENT STOPPED\\x02". Titles
-never hold such characters, so a page can't fake it. client/viewer/frame.patch passes
-the two numbers on, and client/window.c shows them.
+many programs Linux has stopped for lack of it. Then 1 while a site from the user's list keeps
+encryption on, or 0, and the site of the tab in front, if it has one:
+"\\x01PERCENT STOPPED ENFORCED SITE\\x02". Without a memory limit, PERCENT is -1. Titles
+never hold such characters, so a page can't fake it. The viewer passes this on, and
+client/window.c shows it.
 
 It also keeps one invisible pixel in the top right corner, above the browser. The
 viewer puts the pointer there when the user's pointer leaves the window
@@ -82,8 +84,19 @@ class Memory:
             return None  # An older kind of cgroup, or none.
 
 
-def name_for(title, figures):
-    return "\x01%d %d\x02%s" % (*figures, title) if figures else title
+def sites(folder=os.path.expanduser("~/.config/bttf-sites")):
+    """Whether a site from the list keeps encryption on, and the site in front. See watch-sites."""
+    def read(name):
+        try:
+            with open(os.path.join(folder, name), encoding="ascii") as f:
+                return f.read(255)
+        except (OSError, ValueError):
+            return ""
+    return read("now")[:1] == "1", read("front")
+
+
+def name_for(title, figures, enforced=False, front=""):
+    return "\x01%d %d %d %s\x02%s" % (*(figures or (-1, 0)), enforced, front, title)
 
 
 def main():
@@ -97,7 +110,7 @@ def main():
         while source.d.pending_events():
             source.d.next_event()
         corner.keep()
-        name = name_for(mirror.latin1(source.title()), memory.figures())
+        name = name_for(mirror.latin1(source.title()), memory.figures(), *sites())
         if name != announced:
             subprocess.run(["vncconfig", "-display", sys.argv[1], "-set", "desktop=" + name], check=True)
             announced = name

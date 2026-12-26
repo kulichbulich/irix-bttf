@@ -23,9 +23,10 @@ a Mac, and shows it on your SGI in a window that looks and works like an IRIX pr
 > websites that work poorly or not at all.
 
 > [!WARNING]
-> **The picture and everything you type cross your network unencrypted.** Use BTTF only on a home network
-> that you trust, never over the internet. Don't type passwords into it, and don't use it for banking, mail
-> or anything else that is sensitive. [What the key does and doesn't protect](docs/client.md#how-it-is-protected).
+> **The connection is encrypted, but nobody has audited the encryption.** Claude, an AI, wrote most of it from
+> scratch, following the published ChaCha20-Poly1305 specification, not with a library that experts have checked. AI makes mistakes. Use BTTF only on a home network
+> that you trust, never over the internet, and not for banking or anything else that is sensitive.
+> [What is protected, and how](docs/client.md#display-encryption).
 
 ## How it works
 
@@ -63,7 +64,8 @@ Download both files from the **[newest release](https://github.com/littlejackal/
 
     sh bttf-server.sh start
 
-It downloads the server, starts it, and shows an address and a key.
+It downloads the server, starts it, and shows an address and a key. For 10 minutes, the first SGI that connects gets the
+key by itself. [Somebody else on your network could be first](docs/client.md#pairing).
 
 **2. On the SGI,** unpack the client and start it, with the file's own version in place of `VERSION`:
 
@@ -72,7 +74,8 @@ It downloads the server, starts it, and shows an address and a key.
     cd bttf-client-VERSION/n32-mips3
     ./bttf
 
-The first time, it opens the settings. Type the address and the key there, click Apply and close the window:
+The first time, it opens the settings. Type the address there, click Apply and close the window. After those 10 minutes, type the
+key too:
 
 ![The Browser Settings window](docs/browser-settings.png)
 
@@ -87,11 +90,11 @@ Put [compose.yaml](server/compose.yaml) and [seccomp.json](server/seccomp.json) 
     docker compose up -d
     docker exec bttf-server show-key
 
-The second line shows the key. The address is the PC's own on your network.
+The second line shows the key, if you need it. The address is the PC's own on your network.
 
 </details>
 
-`bttf-server.sh` can also `stop`, `update` and `remove` the server. Run it alone to see how.
+`bttf-server.sh` can also `pair` one more SGI, `stop`, `update` and `remove` the server. Run it alone to see how.
 
 ## What has been tested
 
@@ -168,7 +171,9 @@ version. It comes without any warranty.
 [Apache License 2.0](package/licences/Apache-2.0.txt).
 [key-words](server/key-words) is the [EFF's large word list](https://www.eff.org/dice)
 without four words that have a hyphen, under
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The patches in
-[client/viewer/](client/viewer) and [server/tigervnc/](server/tigervnc) change TightVNC and
-TigerVNC, which have the same licence as this project and copyright holders of
-their own.
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+[client/viewer/](client/viewer/ORIGINALS.md) holds TightVNC's viewer and
+[server/tigervnc/](server/tigervnc/ORIGINALS.md) TigerVNC's server, both with our
+changes. They have the same licence as this project and copyright holders of
+their own. libjpeg and zlib, also in client/viewer/, have licences of their own.

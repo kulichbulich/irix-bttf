@@ -1,6 +1,6 @@
 #!/bin/sh
 # Lets a broken or hostile VNC server talk to the patched viewer, which must refuse without touching memory it shouldn't.
-# usage: tests/client/viewer-hostile.sh BUILD     (BUILD made by client/viewer/fetch.sh; needs the image from tests/client/viewer-title.sh)
+# usage: tests/client/viewer-hostile.sh BUILD     (BUILD made by client/viewer/layout.sh; needs the image from tests/client/viewer-title.sh)
 set -eu
 build=$(cd "$1" && pwd)
 docker run --rm -i --init --entrypoint sh -v "$build/tuned:/src:ro" viewer-title <<'S'
@@ -21,6 +21,11 @@ def compact(n): return bytes([n & 127 | 128, n >> 7 & 127 | 128, n >> 14])
 def tight(x, y, w, h, raw, control=b"\0"):
     z = zlib.compress(raw); return rect(x, y, w, h, 7, control + compact(len(z)) + z)
 def cut(length, data): return struct.pack(">BxxxI", 3, length) + data
+def jpeg(w, h, data): return rect(0, 0, w, h, 7, b"\x90" + compact(len(data)) + data)
+def picture(w, h, *options): return subprocess.run(["convert", "-size", f"{w}x{h}", "plasma:", "-sampling-factor", "2x2", *options, "jpg:-"], stdout=subprocess.PIPE, check=True).stdout
+def pointer(x, y): return rect(x, y, 16, 16, -240, bytes(6) + b"\xff" * 64)
+good = picture(W, H); scan = good.index(b"\xff\xda")
+def grown(data): i = data.index(b"\xff\xc0") + 5; return data[:i] + struct.pack(">HH", 65000, 65000) + data[i + 4:]
 fine = tight(0, 0, W, H, b"\1\2\3" * (W * H)) + rect(0, 0, 50, 50, 1, struct.pack(">HH", 150, 50)) + cut(5, b"hello")
 # name: (what the server sends, screen size, length of its name, encodings to ask for, the viewer's answer; None: it carries on; True: so does it, with other messages in between)
 tests = {
@@ -42,6 +47,15 @@ tests = {
     "a new size after the picture": (fine + size(10, 10) + rect(0, 0, 10, 10, 1, struct.pack(">HH", 1, 0)), (W, H), 4, "into", "outside the screen"),
     "huge new size": (size(65535, 65535), (W, H), 4, "into", "screen size"),
     "no new size": (size(0, 0), (W, H), 4, "into", "screen size"),
+    "a JPEG": (jpeg(W, H, good) + fine, (W, H), 4, "copyrect tight", True),
+    "a JPEG cut off in its picture": (jpeg(W, H, good[:scan + 600]), (W, H), 4, "copyrect tight", ""),
+    "a JPEG cut off in its header": (jpeg(W, H, good[:scan - 20]), (W, H), 4, "copyrect tight", ""),
+    "a JPEG that skips past its end": (jpeg(W, H, good[:2] + b"\xff\xe5\xff\xff" + b"x" * 50), (W, H), 4, "copyrect tight", ""),
+    "a JPEG in several passes": (jpeg(W, H, picture(W, H, "-interlace", "JPEG")), (W, H), 4, "copyrect tight", "Wrong JPEG"),
+    "a JPEG that says it is huge": (jpeg(W, H, grown(good)), (W, H), 4, "copyrect tight", "Wrong JPEG"),
+    "colours not asked for": (struct.pack(">BxHH", 1, 0, 2) + bytes(12), (W, H), 4, "copyrect tight", "colours we didn't ask"),
+    "pointer with its tip outside": (pointer(60000, 60000) + pointer(16, 0) + fine, (W, H), 4, "copyrect tight", True),
+    "half a clipboard": (cut(5, b"first") + cut(100000, b"x" * 50000), (W, H), 4, "copyrect tight", ""),
     "huge pointer": (rect(0, 0, 40000, 40000, -240, b"x" * 6 + b"x" * 4000000), (W, H), 4, "copyrect tight", "too large"),
 }
 root = subprocess.run(["xwininfo", "-display", ":2", "-root"], stdout=subprocess.PIPE, text=True).stdout.split("Window id: ")[1].split()[0]

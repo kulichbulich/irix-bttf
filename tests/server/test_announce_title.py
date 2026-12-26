@@ -44,8 +44,8 @@ class MemoryTest(unittest.TestCase):
         self.assertIsNone(self.figures(**{"memory.events": "low 0\n"}))
 
     def test_the_name(self):
-        self.assertEqual(a.name_for("A page", (43, 1)), "\x0143 1\x02A page")
-        self.assertEqual(a.name_for("A page", None), "A page")
+        self.assertEqual(a.name_for("A page", (43, 1), True, "www.example.com"), "\x0143 1 1 www.example.com\x02A page")
+        self.assertEqual(a.name_for("A page", None), "\x01-1 0 0 \x02A page")
 
     def test_a_title_cannot_fake_it(self):
         self.assertEqual(a.mirror.latin1("\x0199 9\x02Bad"), "99 9Bad")

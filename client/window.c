@@ -35,17 +35,21 @@
 #include <Xm/AtomMgr.h>
 #include <Xm/CascadeB.h>
 #include <Xm/DrawingA.h>
+#include <Xm/DrawnB.h>
 #include <Xm/Form.h>
 #include <Xm/Frame.h>
 #include <Xm/Label.h>
+#include <Xm/List.h>
 #include <Xm/MessageB.h>
 #include <Xm/Protocols.h>
 #include <Xm/PushB.h>
 #include <Xm/RowColumn.h>
 #include <Xm/ScrolledW.h>
 #include <Xm/Separator.h>
+#include <Xm/TextF.h>
 #include <Xm/ToggleB.h>
 
+#include "sites.h"
 #include "version.h"
 
 #define CONFIG ".bttf-client"
@@ -88,6 +92,27 @@ static int memory = -1;
 static long stopped = -1;       /* programs that Linux stopped for lack of memory */
 enum { MEMORY_HIGH = 80, MEMORY_FINE = 70 };
 static GC gauge_gc, gauge_high_gc;
+
+/* Whether the picture is encrypted, as the viewer reports it: 0 is no, -1 not known. */
+static Widget padlock;
+static int encryption = -1;
+static GC locked_gc, open_gc;
+enum { LOCK_W = 11, LOCK_H = 13, SHIELD_W = 11 };
+
+/* The user's choice in the settings: a switch in the status bar, and an entry in a menu. */
+static Widget on_off, on_off_entry;
+static int wanted = 1;
+static GC on_gc, light_gc, dark_gc;
+static GC pale_on_gc, pale_edge_gc, pale_dark_gc;       /* while a click does nothing */
+
+/* The sites that are always encrypted, whatever the switch says. The server does it: see
+ * server/watch-sites. It also tells us which site is open. */
+typedef struct { int count; char site[SITES][SITE]; } Sites;
+static Sites sites, sent;       /* in the file, and what the server has */
+static char open_site[SITE];    /* "" for a page that isn't from a website */
+static int enforced = 0;        /* the server says that a listed site is open, in any tab */
+static pid_t updater = 0;       /* takes a new list to the server */
+static Widget add_button, add_entry, remove_entry;
 
 /* These make it look like SGI's own windows, with the user's colour scheme. */
 static String fallbacks[] = {
@@ -162,13 +187,13 @@ static void read_limit(void)
 
 /*
  * Give a setting a value, or take its line out for "". Keep every other line.
- * Return 0 if the file could not be written.
+ * Return 0 if the file could not be written. With "all", there is a line for each site.
  */
-static int save_line(const char *name, const char *value)
+static int save_lines(const char *name, const char *value, const Sites *all)
 {
     char fresh[PATHLEN + 32], line[LINE];
     FILE *in, *out;
-    int fd, bad;
+    int fd, bad, i;
 
     if (!(in = fopen(path, "r")))
         return 0;
@@ -189,6 +214,8 @@ static int save_line(const char *name, const char *value)
         }
     if (value[0])
         fprintf(out, "%s: %s\n", name, value);
+    for (i = 0; all && i < all->count; i++)
+        fprintf(out, "%s: %s\n", name, all->site[i]);
     /* On the disk before the rename, or a power cut could leave an empty file. */
     bad = ferror(in) || ferror(out) || fflush(out) || fsync(fileno(out)) < 0;
     fclose(in);
@@ -198,6 +225,46 @@ static int save_line(const char *name, const char *value)
         return 0;
     }
     return 1;
+}
+
+static int save_line(const char *name, const char *value)
+{
+    return save_lines(name, value, NULL);
+}
+
+static int has_site(const Sites *all, const char *site)
+{
+    int i;
+
+    for (i = 0; i < all->count && strcmp(all->site[i], site); i++)
+        ;
+    return i < all->count;
+}
+
+static void read_sites(void)
+{
+    char line[LINE], word[LINE], site[SITE];
+    FILE *f = fopen(path, "r");
+
+    if (!f)
+        return;                 /* keep what we know */
+    sites.count = 0;
+    while (sites.count < SITES && fgets(line, sizeof line, f))
+        if (is_line(line, "Enforced") && sscanf(line + 9, "%s", word) == 1 && site_clean(word, site)
+            && !has_site(&sites, site))
+            strcpy(sites.site[sites.count++], site);
+    fclose(f);
+}
+
+static int same_sites(const Sites *a, const Sites *b)
+{
+    int i;
+
+    if (a->count != b->count)
+        return 0;
+    for (i = 0; i < a->count && !strcmp(a->site[i], b->site[i]); i++)
+        ;
+    return i == a->count;
 }
 
 /* ---- small Motif helpers ---- */
@@ -311,6 +378,8 @@ static void show_failure(const char *text)
 
 /* Both have ended: the browser quit, another SGI took over, or it went wrong. */
 static void show_memory(int percent);
+static void show_padlock(int how);
+static void show_site(const char *site, int forced);
 
 static void ended(void)
 {
@@ -334,6 +403,8 @@ static void ended(void)
     show_field(RATE, "");
     show_field(METHOD, "");
     show_memory(-1);
+    show_padlock(-1);
+    show_site("", 0);
     stopped = -1;
     show_failure(said[0] ? said : "The browser could not be opened.");
 }
@@ -399,6 +470,8 @@ static void start(void)
     int ends[2];
 
     said[0] = 0;
+    read_sites();
+    sent = sites;               /* the launcher reads the file too */
     sprintf(launch, "%08lx%08lx", (unsigned long)time(NULL) & 0xffffffff,
             (unsigned long)getpid() & 0xffffffff);
     sprintf(variable, "BTTF_LAUNCH=%s", launch);
@@ -528,13 +601,17 @@ static void read_memory(void)
     static int warned = 0;
     unsigned char *data = NULL;
     unsigned long n, left;
-    int percent, format;
+    int percent, format, forced = 0;
     long count;
+    char site[SITE];
     Atom type;
 
-    if (XGetWindowProperty(dpy, viewer, XmInternAtom(dpy, "_BTTF_MEMORY", False), 0, 10, False,
+    if (XGetWindowProperty(dpy, viewer, XmInternAtom(dpy, "_BTTF_MEMORY", False), 0, 75, False,
                            XA_STRING, &type, &format, &n, &left, &data) != Success || !data)
         return;
+    site[0] = 0;
+    if (format == 8 && sscanf((char *)data, "%*d %*d %d %255s", &forced, site) >= 1)
+        show_site(site, forced);
     if (format == 8 && sscanf((char *)data, "%d %ld", &percent, &count) == 2
         && percent >= 0 && percent <= 100 && count >= 0) {
         show_memory(percent);
@@ -601,6 +678,231 @@ static void read_status(void)
     XFree(data);
 }
 
+/* Our own small picture. Locked in the colour of the text, or open and red. */
+static void draw_lock(Window w, GC gc, int x, int height, int locked)
+{
+    int y = (height - LOCK_H) / 2;
+
+    XFillRectangle(dpy, w, gc, x, y + 6, 9, 7);
+    if (locked) {                       /* the bow, two pixels wide */
+        XFillRectangle(dpy, w, gc, x + 1, y + 2, 2, 4);
+        XFillRectangle(dpy, w, gc, x + 6, y + 2, 2, 4);
+        XFillRectangle(dpy, w, gc, x + 2, y, 5, 2);
+    } else {                            /* swung open to the right */
+        XFillRectangle(dpy, w, gc, x + 5, y + 2, 2, 4);
+        XFillRectangle(dpy, w, gc, x + 9, y + 2, 2, 2);
+        XFillRectangle(dpy, w, gc, x + 6, y, 4, 2);
+    }
+}
+
+static int is_enforced(void);
+
+/* Another small picture of our own: a shield with a check mark, while a listed site keeps encryption on. */
+static void draw_shield(Window w, GC gc, int x, int height)
+{
+    static const char inset[] = {4, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4};   /* of each row, from both sides */
+    static const char check[][2] = {{2, 5}, {3, 6}, {4, 5}, {5, 4}, {6, 3}};
+    int y = (height - (int)sizeof inset) / 2, i;
+
+    for (i = 0; i < (int)sizeof inset; i++)
+        XFillRectangle(dpy, w, gc, x + inset[i], y + i, 9 - 2 * inset[i], 1);
+    for (i = 0; i < 5; i++)
+        XClearArea(dpy, w, x + check[i][0], y + check[i][1], 1, 2, False);
+}
+
+static void draw_padlock(Widget w, XtPointer data, XtPointer call)
+{
+    Dimension height;
+
+    if (!XtIsRealized(padlock))
+        return;
+    XClearWindow(dpy, XtWindow(padlock));
+    if (encryption < 0)
+        return;
+    XtVaGetValues(padlock, XmNheight, &height, NULL);
+    draw_lock(XtWindow(padlock), encryption ? locked_gc : open_gc, 0, height, encryption);
+    if (encryption && is_enforced())
+        draw_shield(XtWindow(padlock), locked_gc, LOCK_W + 1, height);
+}
+
+/* The switch does nothing now. */
+static int is_enforced(void)
+{
+    int i;
+
+    for (i = 0; i < sites.count; i++)
+        if (open_site[0] && site_matches(sites.site[i], open_site))
+            return 1;
+    return enforced;
+}
+
+/*
+ * A switch and a padlock. The slider is on the right and green when it is on, or on the left and red. For a site
+ * that is always encrypted, it is on in paler colours, and a click does nothing.
+ */
+static void draw_switch(Widget w, XtPointer data, XtPointer call)
+{
+    enum { WIDE = 22, HIGH = 11, SLIDER = 11 };
+    Dimension height;
+    Window at;
+    int y, forced = is_enforced(), on = wanted || forced, x = on ? WIDE - SLIDER : 0;
+    GC edge = forced ? pale_edge_gc : locked_gc, track = forced ? pale_dark_gc : dark_gc;
+
+    if (!XtIsRealized(on_off))
+        return;
+    at = XtWindow(on_off);
+    XtVaGetValues(on_off, XmNheight, &height, NULL);
+    y = ((int)height - HIGH) / 2;
+    XClearWindow(dpy, at);
+    XFillRectangle(dpy, at, track, 0, y, WIDE, HIGH);
+    XDrawRectangle(dpy, at, edge, 0, y, WIDE - 1, HIGH - 1);
+    XDrawRectangle(dpy, at, edge, x, y, SLIDER - 1, HIGH - 1);
+    /* Raised, like a button: light at the top and left, dark at the bottom and right */
+    XFillRectangle(dpy, at, light_gc, x + 1, y + 1, SLIDER - 2, HIGH - 2);
+    XFillRectangle(dpy, at, track, x + 2, y + 2, SLIDER - 3, HIGH - 3);
+    XFillRectangle(dpy, at, forced ? pale_on_gc : on ? on_gc : open_gc, x + 2, y + 2, SLIDER - 4, HIGH - 4);
+    draw_lock(at, on ? edge : open_gc, WIDE + 4, height, on);
+}
+
+/* A plus sign, a padlock and the shield */
+enum { ADD_W = 31 };
+
+static void draw_add(Widget w, XtPointer data, XtPointer call)
+{
+    Dimension width, height;
+    int x, y;
+    GC gc = XtIsSensitive(add_button) ? locked_gc : dark_gc;
+
+    if (!XtIsRealized(add_button))
+        return;
+    XtVaGetValues(add_button, XmNwidth, &width, XmNheight, &height, NULL);
+    x = ((int)width - ADD_W) / 2;
+    y = (int)height / 2;
+    XFillRectangle(dpy, XtWindow(add_button), gc, x, y - 1, 7, 1);
+    XFillRectangle(dpy, XtWindow(add_button), gc, x + 3, y - 4, 1, 7);
+    draw_lock(XtWindow(add_button), gc, x + 10, height, 1);
+    draw_shield(XtWindow(add_button), gc, x + 22, height);
+}
+
+/* Everything that depends on the open site and the list. */
+static void show_enforced(void)
+{
+    int i, on_list = 0, forced = is_enforced(), can;
+
+    for (i = 0; i < sites.count; i++)
+        on_list |= open_site[0] && site_matches(sites.site[i], open_site);
+    can = open_site[0] && !on_list;
+    XmToggleButtonSetState(on_off_entry, wanted || forced, False);
+    XtSetSensitive(on_off_entry, !forced);
+    XtSetSensitive(remove_entry, on_list);
+    XtSetSensitive(add_entry, can);
+    if (XtIsSensitive(add_button) != can) {
+        XtSetSensitive(add_button, can);
+        if (XtIsRealized(add_button))   /* draws it again, with the rest of the button */
+            XClearArea(dpy, XtWindow(add_button), 0, 0, 0, 0, True);
+    }
+    draw_switch(on_off, NULL, NULL);
+    XtVaSetValues(padlock, XmNwidth, forced ? LOCK_W + SHIELD_W : LOCK_W, NULL);
+    draw_padlock(padlock, NULL, NULL);
+}
+
+/* The server says which site is open. */
+static void show_site(const char *site, int forced)
+{
+    if (site[0] && !site_good(site))
+        site = "";
+    if (!strcmp(site, open_site) && forced == enforced)
+        return;
+    strcpy(open_site, site);
+    enforced = forced;
+    show_enforced();
+}
+
+static void show_switch(int on)
+{
+    if (on == wanted)
+        return;
+    wanted = on;
+    show_enforced();
+}
+
+static void show_padlock(int how)
+{
+    if (how == encryption)
+        return;
+    encryption = how;
+    draw_padlock(padlock, NULL, NULL);
+}
+
+static void read_encryption(void)
+{
+    unsigned char *data = NULL;
+    unsigned long n, left;
+    int format;
+    Atom type;
+
+    if (XGetWindowProperty(dpy, viewer, XmInternAtom(dpy, "_BTTF_ENCRYPTION", False), 0, 3, False,
+                           XA_STRING, &type, &format, &n, &left, &data) != Success || !data)
+        return;
+    if (format == 8 && n == 1)
+        show_padlock(data[0] - '0');
+    XFree(data);
+}
+
+/* Tell the viewer what the settings say now. They may have changed since it started. */
+static char asked;
+
+static int wants_encryption(void)
+{
+    char word[LINE];
+
+    read_line("Encryption", word);
+    return strcmp(word, "none") != 0;
+}
+
+static void ask_encryption(void)
+{
+    char how[2];
+
+    show_switch(wants_encryption());
+    how[0] = wanted ? '1' : '0';
+    how[1] = 0;
+    if (viewer == None || how[0] == asked)
+        return;
+    asked = how[0];
+    XChangeProperty(dpy, viewer, XmInternAtom(dpy, "_BTTF_ENCRYPT", False), XA_STRING, 8,
+                    PropModeReplace, (unsigned char *)how, 1);
+}
+
+/* Bring the server a list that has changed. Another process does it, as that may take a moment. */
+static void send_sites(void)
+{
+    int status = 0;
+
+    if (updater > 0) {
+        if (waitpid(updater, &status, WNOHANG) == 0)
+            return;             /* watch_settings looks again */
+        updater = 0;
+        if (status && viewer != None && !leaving)
+            information("BTTF : Information", "The server did not get the enforcement list. It gets the list\n"
+                        "when you open the browser again.");
+    }
+    if (viewer == None || !launch[0] || same_sites(&sites, &sent))
+        return;
+    sent = sites;
+    if ((updater = fork()) != 0) {
+        if (updater < 0)
+            updater = 0;
+        return;
+    }
+    setsid();
+    close(ConnectionNumber(dpy));
+    if (from_child >= 0)
+        close(from_child);
+    execl(launcher, launcher, "-update", launch, (char *)0);
+    _exit(127);
+}
+
 /* Ask for a picture as large as the space for it. */
 static void ask_size(XtPointer data, XtIntervalId *id)
 {
@@ -624,11 +926,89 @@ static void ask_size(XtPointer data, XtIntervalId *id)
                     PropModeReplace, (unsigned char *)text, strlen(text));
 }
 
+/* Where a field's frame is: two of them have a picture beside the text. */
+static Widget frame_of(int i)
+{
+    Widget w = XtParent(field[i]);
+
+    return i == MEMORY || i == BROWSER ? XtParent(w) : w;
+}
+
+/*
+ * The padlock and the shield are always in sight. A long name is cut, and in a narrow window the fields
+ * that matter least go, then more of the name.
+ */
+static void fit_bar(void)
+{
+    enum { MOST = 30, LEAST = 8, MESSAGE = 30 };
+    static const int leave[] = {SIZE, METHOD, RATE, UPDATES, MEMORY};
+    static int last_width, last_most;
+    Dimension width, w[FIELDS], left, text_w;
+    Position left_x;
+    int i, need, most = strlen(host) > MOST ? MOST : strlen(host), gone[FIELDS];
+    char text[LINE];
+    XmFontList font;
+    XmString s = NULL;
+    Widget right = NULL;
+
+    XtVaGetValues(top, XmNwidth, &width, NULL);
+    if (width == last_width)
+        return;
+    last_width = width;
+    XtVaGetValues(add_button, XmNx, &left_x, XmNwidth, &left, NULL);
+    need = left_x + left + MESSAGE;
+    for (i = BROWSER; i < FIELDS; i++) {
+        gone[i] = 0;
+        XtVaGetValues(frame_of(i), XmNwidth, &w[i], NULL);
+        need += i == BROWSER ? 0 : w[i] + 2;
+    }
+    /* The name's own width, with room for the shield also while there is none */
+    XtVaGetValues(field[BROWSER], XmNfontList, &font, XmNwidth, &text_w, NULL);
+    w[BROWSER] -= text_w;
+    if (!is_enforced())
+        w[BROWSER] += SHIELD_W;
+    i = 0;
+    for (;;) {
+        if (s)
+            XmStringFree(s);
+        if (most < (int)strlen(host))
+            sprintf(text, RENDERER " @ %.*s...", most - 3, host);
+        else
+            sprintf(text, RENDERER " @ %s", host);
+        s = text_of(text);
+        text_w = XmStringWidth(font, s) + 4;
+        if (need + w[BROWSER] + text_w + 2 <= (int)width)
+            break;
+        if (i < (int)XtNumber(leave)) {
+            need -= w[leave[i]] + 2;
+            gone[leave[i++]] = 1;
+        } else if (most > LEAST)
+            most--;
+        else
+            break;
+    }
+    if (most != last_most)
+        XtVaSetValues(field[BROWSER], XmNlabelString, s, XmNwidth, text_w, NULL);
+    last_most = most;
+    XmStringFree(s);
+    for (i = FIELDS - 1; i >= BROWSER; i--) {
+        if (gone[i]) {
+            XtUnmanageChild(frame_of(i));
+            continue;
+        }
+        XtVaSetValues(frame_of(i), XmNrightAttachment, right ? XmATTACH_WIDGET : XmATTACH_FORM,
+                      XmNrightWidget, right, NULL);
+        XtManageChild(frame_of(i));
+        right = frame_of(i);
+    }
+}
+
 /* The browser draws its page anew for each size, so wait until the user is done. */
 static void space_changed(Widget w, XtPointer data, XEvent *event, Boolean *more)
 {
     if (event->type != ConfigureNotify)
         return;
+    fit_bar();
     if (settling)
         XtRemoveTimeOut(settling);
     settling = XtAppAddTimeOut(app, 300, ask_size, NULL);
@@ -683,6 +1063,10 @@ static void adopt(Window w)
     read_title();
     read_status();
     read_memory();
+    read_encryption();
+    asked = 0;
+    ask_encryption();
+    send_sites();                       /* it may have changed while we were connecting */
     read_size();
 }
 
@@ -833,11 +1217,17 @@ static void watch_settings(XtPointer data, XtIntervalId *id)
     Dimension width, height, aw, ah;
 
     XtAppAddTimeOut(app, 1000, watch_settings, NULL);
+    if (updater > 0)
+        send_sites();
     if (stat(path, &st) < 0
         || (st.st_ino == last.st_ino && st.st_mtime == last.st_mtime && st.st_size == last.st_size))
         return;
     last = st;
     read_limit();
+    read_sites();
+    show_enforced();
+    send_sites();
+    ask_encryption();
     if (most_w == old_w && most_h == old_h)
         return;
     limit_size();
@@ -883,6 +1273,320 @@ static void warning_chosen(Widget w, XtPointer data, XtPointer call)
 {
     if (!save_line("MemoryWarning", ((XmToggleButtonCallbackStruct *)call)->set ? "" : "no"))
         information("BTTF : Information", "The setting could not be saved.");
+}
+
+/* From the menu, or from the switch, which has no state of its own to pass on. */
+static void encryption_chosen(Widget w, XtPointer data, XtPointer call)
+{
+    int on = w == on_off_entry ? XmToggleButtonGetState(w) : !wanted;
+
+    if (is_enforced())
+        return;
+    if (!save_line("Encryption", on ? "" : "none"))
+        information("BTTF : Information", "The setting could not be saved.");
+    wanted = -1;                        /* so that both show what the file says now */
+    ask_encryption();
+}
+
+static void switch_pressed(Widget w, XtPointer data, XtPointer call)
+{
+    XEvent *e = ((XmDrawingAreaCallbackStruct *)call)->event;
+
+    if (e->type == ButtonPress && e->xbutton.button == Button1)
+        encryption_chosen(w, NULL, NULL);
+}
+
+/* ---- the enforcement list ---- */
+
+static int save_sites(const Sites *all)
+{
+    if (!save_lines("Enforced", "", all)) {
+        information("BTTF : Information", "The enforcement list could not be saved.");
+        return 0;
+    }
+    read_sites();
+    show_enforced();
+    send_sites();
+    return 1;
+}
+
+/* Add what a text field holds. Return 0 after saying what is wrong with it. */
+static int add_typed(Widget field_of, Sites *all)
+{
+    char *typed = XmTextFieldGetString(field_of), site[SITE];
+    int good = site_clean(typed, site);
+
+    XtFree(typed);
+    if (!good)
+        information("BTTF : Information", "Enter a site such as www.example.com. For all of a site's\n"
+                    "addresses, enter *.example.com.");
+    else if (all->count == SITES && !has_site(all, site)) {
+        information("BTTF : Information", "The enforcement list is full.");
+        good = 0;
+    } else if (!has_site(all, site))
+        strcpy(all->site[all->count++], site);
+    return good;
+}
+
+static void close_dialog(Widget w, XtPointer data, XtPointer call)
+{
+    XtUnmanageChild(w);
+}
+
+/* The keyboard goes to the text field when its dialog opens. */
+static void type_in(Widget w, XtPointer data, XtPointer call)
+{
+    XmProcessTraversal((Widget)data, XmTRAVERSE_CURRENT);
+}
+
+/* A dialog with our own widgets above its two buttons. Returns the column for them. */
+static Widget dialog(Widget *box, const char *title, const char *yes, XtCallbackProc run)
+{
+    XmString y = text_of(yes), n = text_of("Cancel");
+    Widget column;
+    Arg args[2];
+
+    /* It has only the buttons that are named now. */
+    XtSetArg(args[0], XmNokLabelString, y);
+    XtSetArg(args[1], XmNcancelLabelString, n);
+    *box = XmCreateTemplateDialog(top, "enforcement", args, 2);
+    XtVaSetValues(XtParent(*box), XmNtitle, title, NULL);
+    XtVaSetValues(*box, XmNautoUnmanage, False, NULL);
+    XmStringFree(y);
+    XmStringFree(n);
+    XtAddCallback(*box, XmNokCallback, run, NULL);
+    XtAddCallback(*box, XmNcancelCallback, close_dialog, NULL);
+    column = XtVaCreateManagedWidget("column", xmRowColumnWidgetClass, *box, XmNspacing, 6, NULL);
+    return column;
+}
+
+static void words(Widget parent, const char *text)
+{
+    XmString s = text_of(text);
+
+    XtVaCreateManagedWidget("words", xmLabelWidgetClass, parent, XmNlabelString, s,
+                            XmNalignment, XmALIGNMENT_BEGINNING, NULL);
+    XmStringFree(s);
+}
+
+/* Add Site: this site alone, or everything of its owner. */
+static Widget add_box, add_text, choice[2];
+static char offered[2][SITE];
+
+static void offer_chosen(Widget w, XtPointer data, XtPointer call)
+{
+    if (((XmToggleButtonCallbackStruct *)call)->set)
+        XmTextFieldSetString(add_text, offered[w == choice[1]]);
+}
+
+static void add_site(Widget w, XtPointer data, XtPointer call)
+{
+    static Sites all;
+
+    all = sites;
+    if (add_typed(add_text, &all) && save_sites(&all))
+        XtUnmanageChild(add_box);
+}
+
+static void open_add(Widget w, XtPointer data, XtPointer call)
+{
+    Widget column, radio;
+    XmString s;
+    int i, two;
+
+    if (!open_site[0])
+        return;
+    if (!add_box) {
+        column = dialog(&add_box, "BTTF : Add Site", "Add", add_site);
+        words(column, "Always use Display Encryption for:");
+        radio = XmCreateRadioBox(column, "radio", NULL, 0);
+        for (i = 0; i < 2; i++) {
+            choice[i] = XtVaCreateManagedWidget("choice", xmToggleButtonWidgetClass, radio, NULL);
+            XtAddCallback(choice[i], XmNvalueChangedCallback, offer_chosen, NULL);
+        }
+        XtManageChild(radio);
+        add_text = XtVaCreateManagedWidget("site", xmTextFieldWidgetClass, column, XmNcolumns, 40,
+                                           XmNmaxLength, SITE - 1, NULL);
+        XtAddCallback(add_box, XmNmapCallback, type_in, (XtPointer)add_text);
+    }
+    strcpy(offered[0], open_site);
+    two = site_family(open_site, offered[1]);
+    if (!two)
+        offered[1][0] = 0;
+    for (i = 0; i < 2; i++) {
+        s = text_of(offered[i]);
+        XtVaSetValues(choice[i], XmNlabelString, s, NULL);
+        XmStringFree(s);
+        /* Many sites have the login page at another of their addresses. */
+        XmToggleButtonSetState(choice[i], i == two, False);
+    }
+    if (two)
+        XtManageChild(choice[1]);
+    else
+        XtUnmanageChild(choice[1]);
+    XmTextFieldSetString(add_text, offered[two]);
+    XtManageChild(add_box);
+    XRaiseWindow(dpy, XtWindow(XtParent(add_box)));
+}
+
+/* Remove Site: whatever covers the open site. That can be more than one line. */
+static Sites leaves;
+
+static void remove_site(Widget w, XtPointer data, XtPointer call)
+{
+    static Sites all;
+    int i;
+
+    all.count = 0;
+    for (i = 0; i < sites.count; i++)
+        if (!has_site(&leaves, sites.site[i]))
+            strcpy(all.site[all.count++], sites.site[i]);
+    save_sites(&all);
+}
+
+static void open_remove(Widget w, XtPointer data, XtPointer call)
+{
+    static Widget box;
+    char text[4 * SITE + 200];
+    XmString s;
+    int i;
+
+    leaves.count = 0;
+    for (i = 0; i < sites.count; i++)
+        if (open_site[0] && site_matches(sites.site[i], open_site))
+            strcpy(leaves.site[leaves.count++], sites.site[i]);
+    if (!leaves.count)
+        return;
+    if (!box) {
+        box = XmCreateQuestionDialog(top, "remove", NULL, 0);
+        XtVaSetValues(XtParent(box), XmNtitle, "BTTF : Remove Site", NULL);
+        s = text_of("Remove");
+        XtVaSetValues(box, XmNokLabelString, s, NULL);
+        XmStringFree(s);
+        XtUnmanageChild(XmMessageBoxGetChild(box, XmDIALOG_HELP_BUTTON));
+        XtAddCallback(box, XmNokCallback, remove_site, NULL);
+    }
+    strcpy(text, "Remove this from the enforcement list?\n");
+    for (i = 0; i < leaves.count; i++) {
+        if (i == 3) {
+            sprintf(text + strlen(text), "\nand %d more", leaves.count - i);
+            break;
+        }
+        strcat(strcat(text, "\n"), leaves.site[i]);
+    }
+    s = text_of(text);
+    XtVaSetValues(box, XmNmessageString, s, NULL);
+    XmStringFree(s);
+    XtManageChild(box);
+}
+
+/* Edit Enforcement List: works on a copy until OK. */
+static Widget edit_box, edit_list, edit_text;
+static Sites edited;
+
+static void show_edited(void)
+{
+    XmString s;
+    int i;
+
+    XmListDeleteAllItems(edit_list);
+    for (i = 0; i < edited.count; i++) {
+        s = text_of(edited.site[i]);
+        XmListAddItemUnselected(edit_list, s, 0);
+        XmStringFree(s);
+    }
+}
+
+static void edit_add(Widget w, XtPointer data, XtPointer call)
+{
+    if (!add_typed(edit_text, &edited))
+        return;
+    XmTextFieldSetString(edit_text, "");
+    show_edited();
+    XmListSetBottomPos(edit_list, 0);
+}
+
+static void take_out(int at)            /* counted from 1, as Motif does */
+{
+    for (; at < edited.count; at++)
+        strcpy(edited.site[at - 1], edited.site[at]);
+    edited.count--;
+}
+
+static void edit_remove(Widget w, XtPointer data, XtPointer call)
+{
+    int *at, n;
+
+    if (!XmListGetSelectedPos(edit_list, &at, &n))
+        return;
+    while (n > 0)
+        take_out(at[--n]);
+    XtFree((char *)at);
+    show_edited();
+}
+
+/* A double click takes a line back into the field. */
+static void edit_line(Widget w, XtPointer data, XtPointer call)
+{
+    int at = ((XmListCallbackStruct *)call)->item_position;
+
+    if (at < 1 || at > edited.count)
+        return;
+    XmTextFieldSetString(edit_text, edited.site[at - 1]);
+    take_out(at);
+    show_edited();
+    XmProcessTraversal(edit_text, XmTRAVERSE_CURRENT);
+}
+
+static void edit_done(Widget w, XtPointer data, XtPointer call)
+{
+    char *typed = XmTextFieldGetString(edit_text);
+    int more = typed[strspn(typed, " \t")] != 0;
+
+    XtFree(typed);
+    if (more && !add_typed(edit_text, &edited))
+        return;                         /* typed, but not added yet */
+    if (save_sites(&edited))
+        XtUnmanageChild(edit_box);
+}
+
+static void open_edit(Widget w, XtPointer data, XtPointer call)
+{
+    Widget column, row, button;
+    XmString s;
+    Arg args[4];
+    int i;
+
+    if (!edit_box) {
+        column = dialog(&edit_box, "BTTF : Edit Enforcement List", "OK", edit_done);
+        words(column, "Always use Display Encryption for these sites:");
+        i = 0;
+        XtSetArg(args[i], XmNvisibleItemCount, 8); i++;
+        XtSetArg(args[i], XmNselectionPolicy, XmEXTENDED_SELECT); i++;
+        XtSetArg(args[i], XmNlistSizePolicy, XmCONSTANT); i++;
+        edit_list = XmCreateScrolledList(column, "list", args, i);
+        XtAddCallback(edit_list, XmNdefaultActionCallback, edit_line, NULL);
+        XtManageChild(edit_list);
+        words(column, "To change a site, double-click it. *.example.com also covers www.example.com.");
+        edit_text = XtVaCreateManagedWidget("site", xmTextFieldWidgetClass, column, XmNcolumns, 40,
+                                            XmNmaxLength, SITE - 1, NULL);
+        row = XtVaCreateManagedWidget("row", xmRowColumnWidgetClass, column, XmNorientation, XmHORIZONTAL,
+                                      XmNmarginWidth, 0, NULL);
+        for (i = 0; i < 2; i++) {
+            s = text_of(i ? "Remove" : "Add");
+            button = XtVaCreateManagedWidget("button", xmPushButtonWidgetClass, row, XmNlabelString, s, NULL);
+            XmStringFree(s);
+            XtAddCallback(button, XmNactivateCallback, i ? edit_remove : edit_add, NULL);
+        }
+        XtAddCallback(edit_box, XmNmapCallback, type_in, (XtPointer)edit_text);
+    }
+    if (!XtIsManaged(edit_box)) {
+        edited = sites;
+        show_edited();
+        XmTextFieldSetString(edit_text, "");
+        XtManageChild(edit_box);
+    }
+    XRaiseWindow(dpy, XtWindow(XtParent(edit_box)));
 }
 
 static void open_settings(Widget w, XtPointer data, XtPointer call)
@@ -956,9 +1660,18 @@ static void line(Widget pane)
     XtVaCreateManagedWidget("line", xmSeparatorWidgetClass, pane, NULL);
 }
 
+static void submenu(Widget pane, const char *name, char letter, Widget opens)
+{
+    XmString s = text_of(name);
+
+    XtVaCreateManagedWidget("entry", xmCascadeButtonWidgetClass, pane, XmNlabelString, s,
+                            XmNmnemonic, (KeySym)letter, XmNsubMenuId, opens, NULL);
+    XmStringFree(s);
+}
+
 static Widget build_menus(void)
 {
-    Widget menubar = XmCreateMenuBar(form, "menubar", NULL, 0), m, w;
+    Widget menubar = XmCreateMenuBar(form, "menubar", NULL, 0), m, w, secret, sites;
     XmString s;
 
     m = menu(menubar, "File", 'F');
@@ -1004,6 +1717,20 @@ static Widget build_menus(void)
                                 XmNvisibleWhenOff, True, XmNset, wants_warning(), NULL);
     XmStringFree(s);
     XtAddCallback(w, XmNvalueChangedCallback, warning_chosen, NULL);
+    secret = XmCreatePulldownMenu(m, "menu", NULL, 0);
+    submenu(m, "Display Encryption", 'E', secret);
+    s = text_of("Display Encryption On");
+    on_off_entry = XtVaCreateManagedWidget("entry", xmToggleButtonWidgetClass, secret, XmNlabelString, s,
+                                           XmNmnemonic, (KeySym)'O', XmNindicatorType, XmN_OF_MANY,
+                                           XmNvisibleWhenOff, True, XmNset, wanted, NULL);
+    XmStringFree(s);
+    XtAddCallback(on_off_entry, XmNvalueChangedCallback, encryption_chosen, NULL);
+    line(secret);
+    sites = XmCreatePulldownMenu(secret, "menu", NULL, 0);
+    submenu(secret, "Enforcement", 'E', sites);
+    add_entry = entry(sites, "Add Site...", 'A', "", open_add, NULL);
+    remove_entry = entry(sites, "Remove Site...", 'R', "", open_remove, NULL);
+    entry(sites, "Edit Enforcement List...", 'E', "", open_edit, NULL);
 
     m = menu(menubar, "Help", 'H');
     entry(m, "Keys & Shortcuts", 'K', "", show_keys, NULL);
@@ -1016,6 +1743,91 @@ static Widget build_menus(void)
 }
 
 /* ---- the window ---- */
+
+static void build_padlock(Widget inner)
+{
+    XGCValues v;
+    XColor red, exact;
+    Pixel ground;
+
+    XtVaSetValues(field[BROWSER], XmNtopAttachment, XmATTACH_FORM, XmNbottomAttachment, XmATTACH_FORM,
+                  XmNleftAttachment, XmATTACH_FORM, NULL);
+    padlock = XtVaCreateManagedWidget("padlock", xmDrawingAreaWidgetClass, inner, XmNwidth, LOCK_W,
+        XmNheight, LOCK_H, XmNmarginWidth, 0, XmNmarginHeight, 0, XmNresizePolicy, XmRESIZE_NONE,
+        XmNtopAttachment, XmATTACH_FORM, XmNbottomAttachment, XmATTACH_FORM,
+        XmNleftAttachment, XmATTACH_WIDGET, XmNleftWidget, field[BROWSER], XmNleftOffset, 3,
+        XmNrightAttachment, XmATTACH_FORM, XmNrightOffset, 4, NULL);
+    XtAddCallback(padlock, XmNexposeCallback, draw_padlock, NULL);
+    /* Black in the usual schemes, and visible in the dark ones */
+    XtVaGetValues(field[BROWSER], XmNforeground, &v.foreground, XmNbackground, &ground, NULL);
+    XtVaSetValues(padlock, XmNbackground, ground, NULL);
+    locked_gc = XtGetGC(padlock, GCForeground, &v);
+    if (XAllocNamedColor(dpy, DefaultColormapOfScreen(XtScreen(top)), "red", &red, &exact)
+        && red.pixel != ground)
+        v.foreground = red.pixel;
+    open_gc = XtGetGC(padlock, GCForeground, &v);
+}
+
+/* A colour halfway to the background's, or the colour itself if the display has no room for one more. */
+static GC pale(GC of, Pixel ground)
+{
+    Colormap map = DefaultColormapOfScreen(XtScreen(top));
+    XGCValues v;
+    XColor c[2];
+
+    XGetGCValues(dpy, of, GCForeground, &v);
+    c[0].pixel = v.foreground;
+    c[1].pixel = ground;
+    XQueryColors(dpy, map, c, 2);
+    c[0].red = c[0].red / 2 + c[1].red / 2;
+    c[0].green = c[0].green / 2 + c[1].green / 2;
+    c[0].blue = c[0].blue / 2 + c[1].blue / 2;
+    if (XAllocColor(dpy, map, &c[0]))
+        v.foreground = c[0].pixel;
+    return XtGetGC(on_off, GCForeground, &v);
+}
+
+/* At the far left, with the button for the enforcement list beside it. Returns the button. */
+static Widget build_switch(void)
+{
+    XGCValues v;
+    XColor green, exact;
+    Pixel ground;
+    Widget frame = XtVaCreateManagedWidget("frame", xmFrameWidgetClass, bar, XmNshadowType, XmSHADOW_IN,
+        XmNtopAttachment, XmATTACH_FORM, XmNbottomAttachment, XmATTACH_FORM,
+        XmNleftAttachment, XmATTACH_FORM, XmNleftOffset, 2, NULL), inner;
+
+    inner = XtVaCreateManagedWidget("with_picture", xmFormWidgetClass, frame, NULL);
+    on_off = XtVaCreateManagedWidget("on_off", xmDrawingAreaWidgetClass, inner, XmNwidth, 26 + LOCK_W,
+        XmNheight, LOCK_H, XmNmarginWidth, 0, XmNmarginHeight, 0, XmNresizePolicy, XmRESIZE_NONE,
+        XmNtopAttachment, XmATTACH_FORM, XmNbottomAttachment, XmATTACH_FORM,
+        XmNleftAttachment, XmATTACH_FORM, XmNleftOffset, 4,
+        XmNrightAttachment, XmATTACH_FORM, XmNrightOffset, 2, NULL);
+    XtAddCallback(on_off, XmNexposeCallback, draw_switch, NULL);
+    XtAddCallback(on_off, XmNinputCallback, switch_pressed, NULL);
+    XtVaGetValues(field[BROWSER], XmNforeground, &v.foreground, XmNbackground, &ground, NULL);
+    XtVaSetValues(on_off, XmNbackground, ground, NULL);
+    if (XAllocNamedColor(dpy, DefaultColormapOfScreen(XtScreen(top)), "#00b000", &green, &exact)
+        && green.pixel != ground)
+        v.foreground = green.pixel;
+    on_gc = XtGetGC(on_off, GCForeground, &v);
+    XtVaGetValues(frame, XmNtopShadowColor, &v.foreground, NULL);
+    light_gc = XtGetGC(on_off, GCForeground, &v);
+    XtVaGetValues(frame, XmNbottomShadowColor, &v.foreground, NULL);
+    dark_gc = XtGetGC(on_off, GCForeground, &v);
+    pale_on_gc = pale(on_gc, ground);
+    pale_edge_gc = pale(locked_gc, ground);
+    pale_dark_gc = pale(dark_gc, ground);
+    /* It leaves the keyboard with the browser. */
+    add_button = XtVaCreateManagedWidget("add", xmDrawnButtonWidgetClass, bar, XmNwidth, ADD_W + 10,
+        XmNpushButtonEnabled, True, XmNshadowType, XmSHADOW_OUT, XmNtraversalOn, False,
+        XmNhighlightThickness, 0, XmNrecomputeSize, False,
+        XmNtopAttachment, XmATTACH_FORM, XmNbottomAttachment, XmATTACH_FORM,
+        XmNleftAttachment, XmATTACH_WIDGET, XmNleftWidget, frame, XmNleftOffset, 2, NULL);
+    XtAddCallback(add_button, XmNexposeCallback, draw_add, NULL);
+    XtAddCallback(add_button, XmNactivateCallback, open_add, NULL);
+    return add_button;
+}
 
 static void build_gauge(Widget inner)
 {
@@ -1058,8 +1870,8 @@ static void build(void)
     /* A picture that doesn't fit gets scrollbars. */
     int i, room_w = WidthOfScreen(XtScreen(top)) - 16, room_h = HeightOfScreen(XtScreen(top)) - 112;
 
-    /* A long name is cut, so that the other fields keep their room. */
-    sprintf(browser, RENDERER " @ %.40s", host);
+    sprintf(browser, RENDERER " @ %.40s", host);        /* fit_bar cuts it better */
+    wanted = wants_encryption();
     form = XtVaCreateWidget("form", xmFormWidgetClass, top, NULL);
     menubar = build_menus();
 
@@ -1075,8 +1887,8 @@ static void build(void)
             XtVaSetValues(frame, XmNrightWidget, right, NULL);
         s = text_of(i == BROWSER ? browser : widest[i] ? widest[i] : " ");
         inner = frame;
-        if (i == MEMORY)
-            inner = XtVaCreateManagedWidget("memory", xmFormWidgetClass, frame, NULL);
+        if (i == MEMORY || i == BROWSER)
+            inner = XtVaCreateManagedWidget("with_picture", xmFormWidgetClass, frame, NULL);
         field[i] = XtVaCreateManagedWidget("field", xmLabelWidgetClass, inner, XmNlabelString, s,
             XmNalignment, i == STATE ? XmALIGNMENT_BEGINNING : XmALIGNMENT_CENTER, NULL);
         XmStringFree(s);
@@ -1086,10 +1898,13 @@ static void build(void)
         XtVaGetValues(field[i], XmNwidth, &width, NULL);
         XtVaSetValues(field[i], XmNrecomputeSize, False, XmNwidth, width, NULL);
         if (i == STATE)
-            XtVaSetValues(frame, XmNleftAttachment, XmATTACH_FORM, XmNleftOffset, 2, NULL);
+            XtVaSetValues(frame, XmNleftAttachment, XmATTACH_WIDGET, XmNleftWidget, build_switch(),
+                          XmNleftOffset, 2, NULL);
         else if (i == MEMORY)
             build_gauge(inner);
-        else if (i != BROWSER)          /* that one never changes */
+        else if (i == BROWSER)          /* only fit_bar changes its text */
+            build_padlock(inner);
+        else
             show_field(i, " ");
         right = frame;
     }
@@ -1111,6 +1926,8 @@ static void build(void)
     XtAddEventHandler(top, EnterWindowMask | FocusChangeMask, False, entered, NULL);
     XtInsertEventHandler(area, KeyPressMask | KeyReleaseMask, False, pass_key, NULL, XtListHead);
     XtManageChild(form);
+    read_sites();
+    show_enforced();
     if (!wants_bar()) {
         XtVaSetValues(scroll, XmNbottomAttachment, XmATTACH_FORM, NULL);
         XtUnmanageChild(bar);
@@ -1151,6 +1968,7 @@ int window_main(int argc, char **argv)
     read_limit();
     build();
     XtRealizeWidget(top);
+    fit_bar();
     limit_size();
     find_pointer();
     watch_settings(NULL, NULL);
@@ -1164,6 +1982,8 @@ int window_main(int argc, char **argv)
                 read_size();
             else if (event.xproperty.atom == XmInternAtom(dpy, "_BTTF_MEMORY", False))
                 read_memory();
+            else if (event.xproperty.atom == XmInternAtom(dpy, "_BTTF_ENCRYPTION", False))
+                read_encryption();
             else if (event.xproperty.atom == XmInternAtom(dpy, "_BTTF_STATUS", False))
                 read_status();
         } else

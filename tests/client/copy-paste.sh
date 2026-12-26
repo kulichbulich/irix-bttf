@@ -1,7 +1,7 @@
 #!/bin/sh
 # Copies and pastes between the browser and other programs, in both directions.
 # usage: tests/client/copy-paste.sh BUILD [XTIGERVNC]
-# BUILD is made by client/viewer/fetch.sh. XTIGERVNC replaces the image's VNC server, to try a change quickly.
+# BUILD is made by client/viewer/layout.sh. XTIGERVNC replaces the image's VNC server, to try a change quickly.
 # IMAGE names an image to test, instead of building one. Needs Docker on Linux.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 littlejackal

@@ -13,8 +13,8 @@ it suits a mouse, a keyboard and a big screen.
 |---|---|---|
 | One window. Ctrl+N, Shift+click and pop-up windows open a tab, and tabs can't be torn off | The SGI shows one window. A second one would cover the first, with no way back | [one-window](server/one-window/one-window.js) |
 | No incognito windows | They can't be tabs of the ordinary window | [policies.json](server/policies.json) |
-| No sign-in to Chromium, and no sync | It isn't needed, and typing isn't encrypted yet | policies.json |
-| No password manager | Typing and the picture aren't encrypted yet, and the server saves files without a password of its own | policies.json |
+| No sign-in to Chromium, and no sync | It isn't needed | policies.json |
+| No password manager | The server saves files without a password of its own | policies.json |
 | No saved credit cards and addresses | Same reason as the password manager | policies.json |
 | No camera, microphone or screen sharing | The server has no camera or microphone, and would share its own screen | policies.json |
 | No notifications from websites | They would pop up as small windows over the page | policies.json |
@@ -23,7 +23,7 @@ it suits a mouse, a keyboard and a big screen.
 | No AI features and no Google Lens | More buttons, which need Google's services | policies.json |
 | No promotions, usage reports, feedback or ad topics | Clutter and privacy | policies.json |
 | Nothing runs on after the browser closes | Closing the window should really close it | policies.json |
-| Moving pictures are sent as JPEG, less sharp until they stop | Exact video is too much for a 100 Mb network. Text stays exact. Options > Browser Settings turns it off | [moving-jpeg.patch](server/tigervnc/moving-jpeg.patch) |
+| Moving pictures are sent as JPEG, less sharp until they stop | Exact video is too much for a 100 Mb network. Text stays exact. Options > Browser Settings turns it off | [our changes to TigerVNC](server/tigervnc/ORIGINALS.md#what-we-changed) |
 | No full screen, in pages or with F11 | Too much network traffic | policies.json |
 | The title says BTTF, not Chromium | It is one program to its user. The status bar names the browser | [window.c](client/window.c) |
 
@@ -31,7 +31,9 @@ it suits a mouse, a keyboard and a big screen.
 
 | What | Why |
 |---|---|
-| The network connection isn't encrypted | Not built yet. The key itself is never sent. Use it on a trusted network only |
+| Display Encryption isn't from an audited library | Claude wrote it from the published specification, because the published library that we tried takes almost twice the time on an O2. [More about it](docs/client.md#display-encryption) |
+| A site on the enforcement list isn't noticed when it is only a frame in another site's page | The list goes by the address of the page. [More about it](docs/client.md#sites-that-are-always-encrypted) |
+| A new server gives its key to the first computer that asks, and somebody else on your network could be first | So that you don't have to type the key. It ends after 10 minutes, and [can be turned off](docs/client.md#pairing) |
 | No sound | Only the picture is sent |
 | No WebGL, so many games and 3D maps don't work | The server has no graphics card to use, and Chromium's replacement in software isn't on |
 | A page that needs more memory than the server may use is stopped | Better one page than the whole machine. The limit [can be changed](docs/hardware-requirements.md#memory) |

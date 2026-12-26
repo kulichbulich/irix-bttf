@@ -1,0 +1,4 @@
+{
+ "name": "bttf.sites", "description": "Encryption by website", "path": "/usr/local/bin/watch-sites", "type": "stdio",
+ "allowed_origins": ["chrome-extension://hkcnnnedcffdfmgaobjlgfglalbjcell/"]
+}

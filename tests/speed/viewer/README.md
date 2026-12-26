@@ -84,7 +84,7 @@ Frames a second reaching the screen of a four-processor 700 MHz R16000 SGI, 1280
 | | Full-page stripes | 0.2 | 4 | 14 | 0.2 |
 | | 854x480 video | 0.8 | 1.7 | 27 | 1.6 |
 
-- "Exact picture" (Tight without JPEG) and "JPEG" use `bttf-viewer`, which draws whole updates. Hextile uses `vncviewer-stock`, which draws them in pieces, so its counts may include half-finished frames.
+- "Exact picture" (Tight without JPEG) and "JPEG" use `bttf-viewer`, which draws whole updates. Hextile used the original viewer, which draws them in pieces, so its counts may include half-finished frames. It is no longer built, so `bench.sh` doesn't measure it.
 - JPEG takes 25 ms of SGI processor time for each video frame, 50 ms for scrolling and 60 ms for a full page. The viewer uses one processor, and holding it to one with `runon` made no difference.
 - With the unmodified drawing code and quality 6, the same tests at 100 Mb gave 9, 4 and 10 frames/s, and 80 ms for each video frame.
 - The still picture after scrolling matched the container's exactly in the exact mode, apart from mouse pointers.

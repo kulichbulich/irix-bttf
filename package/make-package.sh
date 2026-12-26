@@ -4,14 +4,14 @@
 #   bttf-server-VERSION.tar.gz          the server: what starts the container
 #   bttf-server.sh                      the script from it alone, which needs no other file
 #   bttf-client-source-VERSION.tar.gz   the client's source, which the GPL asks for
-# usage: package/make-package.sh VERSION OUT [BIN DL]     without BIN and DL, only the server's
-# BIN is the bin folder that build-sgi.sh made on the SGI, DL the dl folder that prepare.sh made.
+# usage: package/make-package.sh VERSION OUT [BIN]     without BIN, only the server's
+# BIN is the bin folder that build-sgi.sh made on the SGI.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 littlejackal
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); root=$(dirname "$here")
 version=$1; mkdir -p "$2"; out=$(cd "$2" && pwd)
-if [ $# = 4 ]; then bin=$(cd "$3" && pwd); dl=$(cd "$4" && pwd); else bin=; dl=; fi
+if [ $# = 3 ]; then bin=$(cd "$3" && pwd); else bin=; fi
 commit=$("$here/commit")
 case $commit in *+changes) echo "Commit your changes first, so that the package matches a commit" >&2; exit 1;; esac
 [ -z "$bin" ] || [ "$(cat "$bin/commit")" = "$commit" ] || {
@@ -43,8 +43,9 @@ if [ -n "$bin" ]; then
 mkdir -p "$client/licences" "$source/licences" "$source/package" "$source/tests/speed/display/fps" "$source/tests/speed/viewer"
 for l in "$client" "$source"; do
 	cp "$root/COPYING" "$l/licences/GPL-2.txt"
-	tar xzOf "$dl/jpeg.tar.gz" jpeg-6b/README > "$l/licences/libjpeg.txt"
-	tar xzOf "$dl/zlib.tar.gz" zlib-1.2.13/README > "$l/licences/zlib.txt"
+	cp "$root/client/viewer/jpeg-6b/README" "$l/licences/libjpeg.txt"
+	cp "$root/client/viewer/zlib-1.2.13/README" "$l/licences/zlib.txt"
+	cp "$root/server/secure/monocypher/LICENCE.md" "$l/licences/monocypher.txt"
 done
 
 fill "$here/README.client" > "$client/README"
@@ -55,10 +56,10 @@ mkdir "$client/icon"; cp "$root/client/icon/install-icon" "$root/client/icon/btt
 fill "$here/README.source" > "$source/README"
 fill "$here/licences/README.source" > "$source/licences/README"
 cp -R "$root/client" "$source/"
+mkdir "$source/server"; cp -R "$root/server/secure" "$source/server/"
 cp "$here/prepare.sh" "$here/build-sgi.sh" "$here/commit" "$here/machine-info" "$here/measure" "$source/package/"
 echo "$commit" > "$source/package/commit-id"
 echo "$version" > "$source/package/version-id"
-cp -R "$dl" "$source/dl"
 cp "$root/tests/speed/display/fps/fps.c" "$source/tests/speed/display/fps/"
 cp "$root/tests/speed/viewer/pcpu.c" "$root/tests/speed/viewer/win.sh" "$source/tests/speed/viewer/"
 fi
@@ -66,8 +67,9 @@ fi
 find . -name .DS_Store -delete
 # Nothing about the machines it was made and tested on. PRIVATE holds more words to look for.
 # 192.168.1.20 is the README's example.
+# libjpeg and zlib are unchanged, and the data in a sample picture looks like an address.
 words="(^|[^0-9.])(10\.[0-9]+|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]+\.[0-9]+|/Users/|/usr/people/|BEGIN [A-Z ]*PRIVATE KEY${PRIVATE:+|$PRIVATE}"
-find . -type f ! -path '*/dl/*' > files
+find . -type f ! -path '*/viewer/jpeg-6b/*' ! -path '*/viewer/zlib-1.2.13/*' > files
 while read -r f; do
 	if LC_ALL=C sed 's/192\.168\.1\.20//g' "$f" | LC_ALL=C grep -a -i -q -E "$words"; then echo "$f"; fi
 done < files > found

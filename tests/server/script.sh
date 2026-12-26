@@ -1,7 +1,7 @@
 #!/bin/bash
 # Starts the image in the two ways that the README offers, from the finished package.
 # usage: tests/server/script.sh IMAGE PACKAGE     PACKAGE is a folder that package/make-package.sh made
-# It needs ports 5901 and 5902, and stops if there is a container or key called bttf-server already.
+# It needs port 5902, and stops if there is a container or key called bttf-server already.
 # Without the compose command it skips that part.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 littlejackal
@@ -22,12 +22,16 @@ key() { sed -n 's/^  key:     //p' "$1"; }
 
 echo "--- the script, alone in a folder"
 mkdir "$t/alone"; cp "$package/bttf-server.sh" "$t/alone/"; cd "$t/alone"
-check "explains itself" "$(sh bttf-server.sh 2>&1 | grep -c 'bttf-server.sh')" 5
+check "explains itself" "$(sh bttf-server.sh 2>&1 | grep -c 'bttf-server.sh')" 6
 sh bttf-server.sh start | tee "$t/first"
 key=$(key "$t/first")
 check "shows a key" "$(grep -c -x '[a-z]\{3,9\}-[a-z]\{3,9\}-[a-z]\{3,9\}' <<< "$key")" 1
 check "shows an address" "$(grep -c -E '^  address: [0-9]+(\.[0-9]+){3}$' "$t/first")" 1
-check "answers the launcher" "$(greeting)" "WHISPERER 2"
+check "says that the first SGI gets the key" "$(grep -c 'in the next 10 minutes' "$t/first")" 1
+check "pair" "$(sh bttf-server.sh pair | grep -c 'in the next 10 minutes')" 1
+check "wants a time that makes sense" "$(PAIR_MINUTES=soon sh bttf-server.sh start 2>&1 | grep -c 'PAIR_MINUTES must')" 1
+check "won't change the time by itself" "$(PAIR_MINUTES=5 sh bttf-server.sh start 2>&1 | grep -c 'another PAIR_MINUTES')" 1
+check "answers the launcher" "$(greeting)" "WHISPERER 3"
 check "runs without restarts" "$(running)" "true 0"
 check "has the seccomp profile and no new rights" "$(docker inspect -f '{{json .HostConfig.SecurityOpt}}' bttf-server | grep -c 'defaultAction.*no-new-privileges')" 1
 limit() { docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' bttf-server; }
@@ -49,10 +53,11 @@ sh bttf-server.sh start > "$t/again"
 check "starts again with the same key" "$(key "$t/again")" "$key"
 docker rm -f bttf-server >/dev/null
 mkdir -m 777 "$t/my files"
-DOWNLOADS="$t/my files" sh bttf-server.sh start 127.0.0.1 > "$t/one"
+PAIR_MINUTES=unlimited DOWNLOADS="$t/my files" sh bttf-server.sh start 127.0.0.1 > "$t/one"
 check "downloads go to a chosen folder" "$(saved try "$t/my files") $(grep -c "^Downloads go to $t/my files" "$t/one")" "hello 1"
-check "listens on one address only" "$(docker port bttf-server | sed 's/.*-> //' | sort | tr '\n' ' ')" "127.0.0.1:5901 127.0.0.1:5902 "
+check "listens on one address only" "$(docker port bttf-server | sed 's/.*-> //' | sort | tr '\n' ' ')" "127.0.0.1:5902 "
 check "a new container keeps the key" "$(key "$t/one")" "$key"
+check "and can wait without a limit" "$(grep -c "no time limit" "$t/one")" 1
 
 if docker compose version >/dev/null 2>&1; then
 	echo "--- Docker Compose"
@@ -61,7 +66,7 @@ if docker compose version >/dev/null 2>&1; then
 	sed -i "s|^    image: .*|    image: $IMAGE|" compose.yaml
 	docker compose up -d --pull never 2>&1; sleep 5
 	check "keeps the script's key" "$(docker exec bttf-server show-key)" "$key"
-	check "answers the launcher" "$(greeting)" "WHISPERER 2"
+	check "answers the launcher" "$(greeting)" "WHISPERER 3"
 	check "runs without restarts" "$(running)" "true 0"
 	check "downloads go to /tmp" "$(saved try-$$ /tmp/bttf-downloads)" hello
 	check "has a memory limit" "$(limit)" "3221225472 3221225472"

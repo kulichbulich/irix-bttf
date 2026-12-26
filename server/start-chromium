@@ -33,5 +33,5 @@ if [ "${NAME_BTTF:-yes}" != no ]; then
 fi
 exec chromium --no-first-run --no-default-browser-check --password-store=basic \
 	--disable-gpu --start-maximized \
-	--load-extension="$HOME/.config/irix-look/scrollbars,/usr/local/share/one-window" \
+	--load-extension="$HOME/.config/irix-look/scrollbars,/usr/local/share/one-window,/usr/local/share/open-sites" \
 	--disable-features=DisableLoadExtensionCommandLineSwitch "$@"

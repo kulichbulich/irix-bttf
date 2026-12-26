@@ -1,7 +1,7 @@
 #!/bin/sh
 # Checks without an SGI that a video turns exact each time it stops, by stopping it many times with several viewers.
 # A high frame rate makes the moment that once went wrong much more likely.
-# usage: tests/client/stopped-video.sh BUILD [XTIGERVNC]     (BUILD made by client/viewer/fetch.sh; needs the image from tests/client/viewer-title.sh)
+# usage: tests/client/stopped-video.sh BUILD [XTIGERVNC]     (BUILD made by client/viewer/layout.sh; needs the image from tests/client/viewer-title.sh)
 set -eu
 build=$(cd "$1" && pwd); server=${2:+-v $(realpath "$2"):/usr/bin/Xtigervnc:ro}; cd "$(dirname "$0")/../.."
 # shellcheck disable=SC2086

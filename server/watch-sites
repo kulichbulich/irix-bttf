@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 littlejackal
+"""Turn encryption on while a site from the user's list is open.
+
+Chromium starts this for its extension "Open sites", which sends the names of the open sites here.
+Three small files in ~/.config/bttf-sites connect it with the rest:
+
+    list    the user's patterns, one on each line. serve-client writes it.
+    now     "1" while bttf-gate must encrypt the picture, or else "0". Always written in place, as
+            bttf-gate has it mapped into its memory and looks at it before each piece that it sends.
+    front   the site of the tab in front. announce-title sends it to the SGI, for its menus.
+
+Whenever it isn't clear what is open, and there is a list, "now" is "1". The names stay in these files:
+don't log them.
+"""
+import json
+import os
+import re
+import select
+import struct
+import sys
+import time
+from pathlib import Path
+
+FOLDER = Path.home() / ".config/bttf-sites"
+# Off only this long after the site has gone, as its last picture may still be on its way.
+LINGER = 1.0
+MAX_MESSAGE = 1 << 20
+PATTERN = re.compile(r"(\*\.)?[a-z0-9_-]+(\.[a-z0-9_-]+)*|\[[0-9a-f:.]+\]", re.ASCII)
+MOST = 100  # The same in client/sites.c.
+
+
+def matches(pattern, site):
+    """"*.example.com" is example.com itself, and everything below it."""
+    if pattern.startswith("*."):
+        return site == pattern[2:] or site.endswith(pattern[1:])
+    return site == pattern
+
+
+def good_patterns(lines):
+    return [p for p in lines if len(p) <= 255 and PATTERN.fullmatch(p)][:MOST]
+
+
+def read_list(folder=FOLDER):
+    try:
+        return good_patterns((folder / "list").read_text("ascii", "replace").splitlines())
+    except OSError:
+        return []
+
+
+def replace(path, text):
+    new = path.with_name(path.name + ".new")
+    new.write_text(text, "ascii", "replace")
+    os.replace(new, path)
+
+
+def set_now(on, folder=FOLDER):
+    fd = os.open(folder / "now", os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        os.pwrite(fd, b"1" if on else b"0", 0)
+    finally:
+        os.close(fd)
+
+
+def write_list(patterns, folder=FOLDER):
+    """For serve-client. Encrypt until watch-sites has compared the new list with what is open."""
+    folder.mkdir(parents=True, exist_ok=True)
+    if patterns:
+        set_now(True, folder)
+    if patterns != read_list(folder) or not (folder / "list").exists():
+        replace(folder / "list", "".join(p + "\n" for p in patterns))
+
+
+class Watch:
+    def __init__(self, folder=FOLDER, clock=time.monotonic):
+        self.folder, self.clock = folder, clock
+        self.open = None  # not known yet
+        self.front = None
+        self.stamp = self.patterns = None
+        self.until = 0
+
+    def listed(self, site):
+        return any(matches(p, site) for p in self.patterns)
+
+    def hear(self, message):
+        if isinstance(message.get("coming"), str):
+            if self.listed(message["coming"]):
+                self.encrypt()
+        elif isinstance(message.get("open"), list):
+            self.open = [s for s in message["open"] if isinstance(s, str)]
+            front = str(message.get("front", ""))
+            if not PATTERN.fullmatch(front) or len(front) > 255 or front.startswith("*"):
+                front = ""
+            if front != self.front:
+                self.front = front
+                replace(self.folder / "front", front)
+        self.look()
+
+    def encrypt(self):
+        self.until = self.clock() + LINGER
+        set_now(True, self.folder)
+
+    def look(self):
+        """Compare what is open with the list, which may have changed."""
+        try:
+            s = os.stat(self.folder / "list")
+            stamp = s.st_ino, s.st_mtime_ns
+        except OSError:
+            stamp = None
+        if stamp != self.stamp or self.patterns is None:
+            self.stamp, self.patterns = stamp, read_list(self.folder)
+        if self.patterns and (self.open is None or any(map(self.listed, self.open))):
+            self.encrypt()
+        elif not self.patterns or self.clock() >= self.until:
+            set_now(False, self.folder)
+
+    def finish(self):
+        self.open = None
+        replace(self.folder / "front", "")
+        self.look()
+
+
+def main():
+    FOLDER.mkdir(parents=True, exist_ok=True)
+    watch, data, fd = Watch(), b"", sys.stdin.fileno()
+    watch.look()
+    while True:
+        if select.select([fd], [], [], 0.1)[0]:
+            fresh = os.read(fd, 65536)
+            if not fresh:
+                break
+            data += fresh
+            while len(data) >= 4:
+                size = struct.unpack("=I", data[:4])[0]
+                if size > MAX_MESSAGE:
+                    watch.finish()
+                    sys.exit(1)
+                if len(data) < 4 + size:
+                    break
+                try:
+                    message = json.loads(data[4:4 + size])
+                except ValueError:
+                    message = None
+                data = data[4 + size:]
+                if isinstance(message, dict):
+                    watch.hear(message)
+        else:
+            watch.look()
+    watch.finish()
+
+
+if __name__ == "__main__":
+    main()
