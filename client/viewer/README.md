@@ -8,7 +8,7 @@ TightVNC 1.3.10's `vncviewer`, changed and built with MIPSpro on IRIX 6.5. It ne
 | `-n32 -mips3` | also R4000, R4400 and R4600, such as most Indys and Indigo2s, with IRIX 6.5 |
 | `-32 -mips2` | what IRIX 5.3 would need. It was linked against 6.5's libraries and has never run on 5.3 |
 
-All three were built and run on one SGI, a 700 MHz R16000 with IRIX 6.5.30. Of older machines, only an O2 with a 195 MHz R10000 and IRIX 6.5.22 has been tried, with `-n32 -mips3`.
+All three were built and run on one SGI, a 700 MHz R16000 with IRIX 6.5.30. Of slower machines, only O2s with an R5000 and an R10000 have been tried, with `-n32 -mips3`. There, `-32 -mips2` was only built and passed its self-tests.
 
     ./layout.sh BUILD         # on a Mac or Linux machine: put the sources and scripts in BUILD
     # copy BUILD to ~/vncviewer-test on the SGI, then there:
