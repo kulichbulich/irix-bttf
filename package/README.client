@@ -14,10 +14,11 @@ Few people have tried it yet. Please expect problems, and report them.
 READ THIS FIRST: NOBODY HAS AUDITED THE ENCRYPTION
 --------------------------------------------------
 
-The connection is encrypted. Claude, an AI, wrote most of the encryption from
-scratch, following the published ChaCha20-Poly1305 specification. It does not
-come from a library that experts have checked. AI makes mistakes, and in
-encryption they are easy to miss.
+Display encryption is available, but nobody has audited it. What you type is
+always encrypted. The picture is too, unless you turn that off. Claude, an AI,
+wrote most of the encryption from scratch, following the published
+ChaCha20-Poly1305 specification. It does not come from a library that experts
+have checked. AI makes mistakes, and in encryption they are easy to miss.
 
   - Use it only on a home network that you trust. Never over the internet.
   - Do not use it for banking or anything else that is sensitive.
