@@ -8,7 +8,7 @@ TightVNC 1.3.10's `vncviewer`, changed and built with MIPSpro on IRIX 6.5. It ne
 | `-n32 -mips3` | also R4000, R4400 and R4600, such as most Indys and Indigo2s, with IRIX 6.5 |
 | `-32 -mips2` | what IRIX 5.3 would need. It was linked against 6.5's libraries and has never run on 5.3 |
 
-All three were built and run on one SGI, a 700 MHz R16000 with IRIX 6.5.30. Nothing older has been tried yet.
+All three were built and run on one SGI, a 700 MHz R16000 with IRIX 6.5.30. Of older machines, only an O2 with a 195 MHz R10000 and IRIX 6.5.22 has been tried, with `-n32 -mips3`.
 
     ./layout.sh BUILD         # on a Mac or Linux machine: put the sources and scripts in BUILD
     # copy BUILD to ~/vncviewer-test on the SGI, then there:
@@ -16,7 +16,7 @@ All three were built and run on one SGI, a 700 MHz R16000 with IRIX 6.5.30. Noth
 
 - `lib/libviewer.a` is the same viewer as a part of [`bttf`](../../docs/client.md), which is what users start. `embedded.c` replaces its Athena widgets there, because Motif can't share a program with them.
 - `TOOLS=1` for `build-irix.sh` builds the measuring tools too.
-- `bttf-viewer` decodes JPEG straight into the window's image and draws each update in one go, so half-finished updates don't show. Run it with `-x11cursor`. The SGI then draws the pointer itself, in the browser's shape and two colours. `tests/client/viewer-pointer.sh BUILD` checks that on Linux.
+- `bttf-viewer` decodes JPEG straight into the window's image and draws each update in one go, so half-finished updates don't show. After scrolling, it reads the moved parts back from the window while nothing else happens, so that a new page can still be drawn at once instead of in hundreds of pieces. Run it with `-x11cursor`. The SGI then draws the pointer itself, in the browser's shape and two colours. `tests/client/viewer-pointer.sh BUILD` checks that on Linux.
 
 **Displays.** The viewer picks the TrueColor mode with the most colours the display offers, up to 24 bits, even if it isn't the default, and otherwise 256 colours. With fewer than 24 bits it dithers, and in 256 colours it keeps plain greys clean. `-depth 8` (or 12, 15, 24) forces one. `tests/client/viewer-displays.sh BUILD` checks this on Linux. On the R16000, scrolling took 6 ms of processor time per update at 24 bits, 16 ms at 8 bits and 19 ms at 15 bits. Older machines will be several times slower.
 
