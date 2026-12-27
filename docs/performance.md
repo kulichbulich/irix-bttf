@@ -11,7 +11,7 @@ run commands on your machines. It needs BTTF 0.5.0 or newer, and no compiler.
 3. **Send nothing.** Write the report to a file. The person reads it and decides.
 4. **Keep private things out of the report:** web addresses, page titles, typed text, names of people and machines,
    IP addresses, serial numbers and screenshots with personal content. **Never read or show the key**, which is in
-   `~/.bttf-client`.
+   `~/.bttf/bttf-client.conf`.
 5. **Ask the person to work the browser** (open a page, scroll, play a video) unless you can do that yourself. The
    SGI's screen belongs to them.
 6. **Report what you measured, and mark guesses as guesses.** Repeat a surprising number before you believe it.

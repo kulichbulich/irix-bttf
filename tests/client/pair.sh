@@ -35,9 +35,9 @@ real() { docker exec pt-browser show-key; }
 state() { docker exec pt-browser cat /var/lib/bttf-server/paired; }
 late() { docker exec pt-browser touch -d '11 minutes ago' /var/lib/bttf-server/paired; }
 # An SGI with only the address. It goes on to the viewer, which fails here, so only its first message counts.
-sgi_new() { sgi sh -c "mkdir -p $1; rm -f $1/.bttf-client; umask 077; echo 'Host: pt-browser' > $1/.bttf-client"; }
+sgi_new() { sgi sh -c "mkdir -p $1/.bttf; rm -f $1/.bttf/bttf-client.conf; umask 077; echo 'Host: pt-browser' > $1/.bttf/bttf-client.conf"; }
 sgi_start() { sgi sh -c "HOME=/home/sgi/$1 timeout 40 w/bttf -into 1 800x600 2>&1 | head -1"; }
-sgi_key() { sgi sed -n 's/^Key: //p' "$1/.bttf-client"; }
+sgi_key() { sgi sed -n 's/^Key: //p' "$1/.bttf/bttf-client.conf"; }
 got() { [ "$(sgi_key "$1")" = "$(real)" ] && echo yes || echo "no$(sgi_key "$1" | sed 's/.*/, another/')"; }
 
 docker run -d --name pt-sgi --network pt-net --init -v "$build/tuned:/src:ro" -v "$root:/repo:ro" bttf-test-pair sleep infinity >/dev/null
@@ -45,7 +45,7 @@ sgi /repo/tests/client/build.sh
 server
 
 echo "--- a save that fails, then two at once"
-sgi_new broken; sgi chmod 500 broken
+sgi_new broken; sgi chmod 500 broken/.bttf
 check "an SGI that can't save the key says so" "$(sgi_start broken | cut -d. -f1)" "bttf: Cannot write /home/sgi/broken/"
 sleep 1
 check "and the server still waits" "$(state)" ""
@@ -54,7 +54,7 @@ for i in 1 2 3 4 5; do sgi_start "s$i" > /dev/null & done; wait
 check "only one of five gets the key" "$(for i in 1 2 3 4 5; do got "s$i"; done | grep -c yes)" 1
 check "the server is paired" "$(state)" paired
 for i in 1 2 3 4 5; do [ "$(got s$i)" != yes ] || first=s$i; done
-check "only its owner can read the settings" "$(sgi stat -c %a "$first/.bttf-client")" 600
+check "only its owner can read the settings" "$(sgi stat -c %a "$first/.bttf/bttf-client.conf")" 600
 check "it opens the browser with the key" "$(sgi_start "$first" >/dev/null; docker logs pt-browser 2>&1 | grep -c 'settings for' | sed 's/^[2-9]/more/')" more
 
 echo "--- another one"

@@ -24,6 +24,8 @@ it suits a mouse, a keyboard and a big screen.
 | No promotions, usage reports, feedback or ad topics | Clutter and privacy | policies.json |
 | Nothing runs on after the browser closes | Closing the window should really close it | policies.json |
 | Moving pictures are sent as JPEG, less sharp until they stop | Exact video is too much for a 100 Mb network. Text stays exact. Options > Browser Settings turns it off | [our changes to TigerVNC](server/tigervnc/ORIGINALS.md#what-we-changed) |
+| No warning before a download from a website without https, or of a program | Chromium would wait for an answer to each. IRIX users visit many old websites, and those programs don't run on an SGI. Check what you pass on to a PC | policies.json |
+| Chromium has no downloads button and no list while they go to the SGI | View > Downloads has them. The button appears while a download stands still, as Chromium may be asking something there | [downloads](server/downloads/downloads.js) |
 | No full screen, in pages or with F11 | Too much network traffic | policies.json |
 | The title says BTTF, not Chromium | It is one program to its user. The status bar names the browser | [window.c](client/window.c) |
 
@@ -37,7 +39,13 @@ it suits a mouse, a keyboard and a big screen.
 | No sound | Only the picture is sent |
 | No WebGL, so many games and 3D maps don't work | The server has no graphics card to use, and Chromium's replacement in software isn't on |
 | A page that needs more memory than the server may use is stopped | Better one page than the whole machine. The limit [can be changed](docs/hardware-requirements.md#memory) |
-| Downloads stay on the server, in `/tmp/bttf-downloads` or a folder you choose | Nothing copies them to the SGI yet |
+| Downloads stay on the server, in `/tmp/bttf-downloads` or a folder you choose | Sending them to the SGI is [experimental](docs/client.md#files-on-the-sgi), and off at first |
+| With browser data on the SGI, a lost connection can lose the last half minute | Chromium writes cookies only every 30 seconds, and everything on the server is deleted at once |
+| With browser data on the SGI, websites that store the most lose what they stored: 30 MB in all is kept | An SGI's disk and network are small. Cookies and logins kept in cookies always stay |
+| Websites can't upload files | Chromium sees only the server's files, so its file dialogs are off. Uploads from the SGI may come later |
+| "Save as" and "Save link as" are grey, and a PDF's own download button does nothing | They would show the server's folders. Right-click has [entries that save in the Downloads folder](docs/client.md#saving-files) instead |
+| No printing, and no saving of a page as a PDF | It would save on the server, through the same dialog |
+| Pages of the server's own files (`file://`) are blocked | You would see the server's files, not the SGI's |
 | One SGI at a time. A second one takes over | There is one browser on one screen |
 | Tabs, the address box and some buttons stay rounded | Chromium draws them itself, and themes can't change that |
 | Titles show only Western European letters | IRIX's window titles |

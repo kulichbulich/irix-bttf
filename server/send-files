@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 littlejackal
+"""The server's half of the file connection: send downloads to the SGI while Chromium still receives them.
+
+serve-client accepts the connection and gives it to a Link, which asks the client on the SGI to make, write and
+rename files. The messages are SFTP's, version 3, without SSH. client/files.c answers them.
+
+Nothing of a download stays here. The browser saves in FOLDER, which is memory. This program reads each file while
+it grows, and once the SGI has a piece, it frees that piece's memory by punching a hole in the file. Chromium only
+ever adds at the end, so it doesn't notice. What only Chromium does is in the class with its name. If the SGI is slower than the website, the extension "Downloads"
+pauses Chromium's downloads for a while.
+
+As a program, this is what Chromium starts for that extension. It passes the messages on, between the extension
+and the Unix socket in STATE. They are Chromium's own: a 4-byte length, and JSON.
+
+    from the extension: {"id", "name", "state", "have", "total"}    a download that is new or has changed
+    to it:              {"hold": true or false}                     pause what is running, or go on
+                        {"cancel": true}                            the SGI is gone
+
+File names and addresses are private: don't log them.
+"""
+import collections
+import ctypes
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import select
+import socket
+import stat
+import struct
+import sys
+import threading
+import time
+import unicodedata
+from pathlib import Path
+
+FOLDER = Path("/dev/shm/bttf-downloads")
+STATE = Path.home() / ".config/bttf-files"
+PIECE = 32768
+MOST_WAITING = 16  # Requests without an answer: half a megabyte on its way.
+HOLD, GO_ON = 16 << 20, 5 << 20  # Bytes that wait for the SGI. Chromium takes a moment to pause.
+QUIET_SECONDS = 10  # Then a small question shows whether the SGI is still there.
+DEAD_SECONDS = int(os.environ.get("DEAD_SECONDS", "60"))
+NAME_SECONDS = 1    # to wait for a new download's name, so that it has it from the start
+EMPTY_SECONDS = 2   # before an empty file counts as a download, and not as a name that Chromium holds
+PROGRESS_SECONDS = 0.5
+MAX_MESSAGE = 1 << 20
+# client/files.c has the same numbers.
+INIT, VERSION, OPEN, CLOSE, WRITE, REMOVE, STAT, RENAME = 1, 2, 3, 4, 6, 13, 17, 18
+STATUS, HANDLE, ATTRS, EXTENDED = 101, 102, 105, 200
+WANT_WRITE, WANT_NEW, WANT_ONLY_NEW = 2, 8, 32
+ARRIVING, SAVED, FAILED, CANCELLED = range(4)
+
+libc = ctypes.CDLL(None, use_errno=True)
+sys.dont_write_bytecode = True
+
+
+def load(name):
+    """A program next to this one, as a module."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(Path(__file__).resolve().parent / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+borrowed = load("borrow-data")
+
+
+def free(fd, start, end):
+    """Give back the memory of a part of the file, in whole pages. Its size stays the same."""
+    start -= start % 4096
+    end -= end % 4096
+    if end > start and libc.fallocate(fd, 1 | 2, ctypes.c_long(start), ctypes.c_long(end - start)):  # keep the size, punch a hole
+        raise OSError(ctypes.get_errno(), "fallocate")
+
+
+def sgi_name(name):
+    """A file name that IRIX programs can show: Latin-1, without anything that a shell or the desktop may trip over."""
+    name = "".join(c for c in unicodedata.normalize("NFC", name) if c >= " " and not "\x7f" <= c < "\xa0" and c != "/")
+    out = ""
+    for c in name:
+        for option in (c, "".join(p for p in unicodedata.normalize("NFKD", c) if not unicodedata.combining(p)), "_"):
+            if option and option.encode("latin-1", "ignore").decode("latin-1") == option:
+                out += option
+                break
+    if out[:1] in ("", ".", "-"):
+        out = "_" + out[1:]
+    stem, dot, end = out.rpartition(".")
+    if len(out) > 200:
+        out = stem[:200 - len(end) - 1] + dot + end if dot and len(end) < 20 else out[:200]
+    return out
+
+
+def numbered(name, n):
+    """"film.mpg", "film (1).mpg", and so on, as Chromium does it."""
+    if not n:
+        return name
+    stem, dot, end = name.rpartition(".")
+    return f"{stem} ({n}).{end}" if dot and stem else f"{name} ({n})"
+
+
+def text(s):
+    s = s if isinstance(s, bytes) else s.encode("latin-1")
+    return struct.pack(">I", len(s)) + s
+
+
+class Gone(Exception):
+    """The SGI hung up, went silent or answered nonsense."""
+
+
+class Failed(Exception):
+    """The SGI couldn't do it, and says why."""
+
+
+class Sftp:
+    """Ask the SGI. Each answer goes to the function that came with the request."""
+
+    def __init__(self, conn, clock=time.monotonic):
+        self.conn, self.clock = conn, clock
+        self.waiting = collections.OrderedDict()  # number: (function, time)
+        self.number = 0
+        self.data = b""
+        self.heard = clock()
+        self.patience = lambda: DEAD_SECONDS
+        conn.settimeout(DEAD_SECONDS)
+        self.send(struct.pack(">BI", INIT, 3))
+        kind, body = self.packet(DEAD_SECONDS)
+        if kind != VERSION or body[:4] != struct.pack(">I", 3):
+            raise Gone
+
+    def send(self, body):
+        try:
+            self.conn.sendall(struct.pack(">I", len(body)) + body)
+        except OSError as e:
+            raise Gone from e
+
+    def ask(self, kind, body, then):
+        self.number = (self.number + 1) % 2**32
+        self.waiting[self.number] = then, self.clock()
+        self.send(struct.pack(">BI", kind, self.number) + body)
+
+    def packet(self, seconds):
+        """The next whole message, or None if there is none within the time."""
+        end = self.clock() + seconds
+        while True:
+            if len(self.data) >= 4:
+                size = struct.unpack(">I", self.data[:4])[0]
+                if not 1 <= size <= 40000:
+                    raise Gone
+                if len(self.data) >= 4 + size:
+                    body, self.data = self.data[4:4 + size], self.data[4 + size:]
+                    return body[0], body[1:]
+            left = end - self.clock()
+            if not select.select([self.conn], [], [], max(0, left))[0]:
+                return None
+            try:
+                fresh = self.conn.recv(65536)
+            except OSError as e:
+                raise Gone from e
+            if not fresh:
+                raise Gone
+            self.heard = self.clock()
+            self.data += fresh
+
+    def answers(self, seconds=0):
+        """Hand out the answers that are there. Wait for the first one up to the given time."""
+        while packet := self.packet(seconds):
+            seconds = 0
+            kind, body = packet
+            if len(body) < 4 or (number := struct.unpack(">I", body[:4])[0]) not in self.waiting:
+                raise Gone
+            then = self.waiting.pop(number)[0]
+            problem, body = None, body[4:]
+            if kind == STATUS:
+                if len(body) < 8:
+                    raise Gone
+                size = struct.unpack(">I", body[4:8])[0]
+                if struct.unpack(">I", body[:4])[0]:
+                    problem = body[8:8 + size].decode("ascii", "replace")
+            then(problem, kind, body)
+        if self.waiting:
+            if self.clock() - max(self.heard, next(iter(self.waiting.values()))[1]) > self.patience():
+                raise Gone
+        elif self.clock() - self.heard > QUIET_SECONDS:
+            self.ask(STAT, text("/"), lambda *_: None)
+
+    def now(self, kind, body):
+        """Ask, and wait for this answer."""
+        result = []
+        self.ask(kind, body, lambda *a: result.append(a))
+        while not result:
+            self.answers(1)
+        problem, kind, body = result[0]
+        if problem is not None:
+            raise Failed(problem)
+        return kind, body
+
+
+class Chromium:
+    """How this browser names the files that it is still writing. Everything else here suits any browser that only
+    adds at the end of a file, and has an extension with the messages above. Another one needs its own class."""
+
+    @staticmethod
+    def is_final(name):
+        return not name.endswith(".crdownload") and not name.startswith(".org.chromium.")
+
+    @classmethod
+    def final_name(cls, name):
+        """What a file will be called, or None if its name doesn't say yet."""
+        if cls.is_final(name):
+            return name
+        if name.endswith(".crdownload") and not re.fullmatch(r"Unconfirmed \d+\.crdownload", name):
+            return name[:-len(".crdownload")]
+        return None
+
+
+class Download:
+    """One file that Chromium writes, and its copy on the SGI."""
+
+    def __init__(self, fd, number):
+        self.fd, self.number = fd, number
+        s = os.fstat(fd)
+        self.key = s.st_dev, s.st_ino
+        self.path = None        # here, now
+        self.id = None          # Chromium's number for it, if we know which one it is
+        self.handle = None
+        self.part = None        # its name on the SGI
+        self.sent = self.saved = 0
+        self.acks = {}
+        self.problem = None
+        self.shown = self.found = 0
+
+    def saved_piece(self, at, size, problem):
+        if problem is not None:
+            self.problem = self.problem or problem
+            return
+        self.acks[at] = size
+        start = self.saved
+        while self.saved in self.acks:
+            self.saved += self.acks.pop(self.saved)
+        free(self.fd, start, self.saved)
+
+
+class Downloads:
+    """Send everything that appears in the folder, and delete it here."""
+
+    def __init__(self, sftp, tell, folder=FOLDER, browser=Chromium, clock=time.monotonic):
+        self.sftp, self.tell, self.folder, self.browser, self.clock = sftp, tell, folder, browser, clock
+        self.files = {}         # (device, inode): Download
+        self.known = {}         # Chromium's number: what the extension said last
+        self.count = 0
+        self.holding = False
+        self.lock = threading.Lock()
+
+    def hear(self, message):
+        """From the extension, in a thread of its own."""
+        if not isinstance(message, dict) or type(message.get("id")) is not int:
+            return
+        with self.lock:
+            old = self.known.get(message["id"], {})
+            self.known[message["id"]] = {
+                "name": str(message.get("name") or old.get("name", "")), "state": str(message.get("state", "")),
+                "total": max(0, int(message.get("total") or 0))}
+            while len(self.known) > 1000:
+                self.known.pop(next(iter(self.known)))
+
+    def look(self):
+        """Find new files, and where the others are now."""
+        there = {}
+        with os.scandir(self.folder) as entries:
+            for e in entries:
+                try:
+                    s = e.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(s.st_mode):
+                        continue
+                    key = s.st_dev, s.st_ino
+                    if key not in self.files:
+                        fd = os.open(e.path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+                        self.count += 1
+                        d = Download(fd, self.count)
+                        self.files[d.key] = d
+                        key = d.key
+                    there[key] = e.name
+                except OSError:
+                    continue  # It has just been renamed or deleted.
+        for key, d in self.files.items():
+            d.path = there.get(key)
+        with self.lock:
+            taken = {d.id for d in self.files.values()}
+            free_ids = [i for i, k in self.known.items() if i not in taken and k["state"] == "in_progress" and k["name"]]
+            unknown = [d for d in self.files.values() if d.id is None and not self.only_a_name(d)]
+            if len(free_ids) == 1 and len(unknown) == 1:  # Else it isn't clear which is which.
+                unknown[0].id = free_ids[0]
+
+    def only_a_name(self, d):
+        """Chromium holds a file's final name with an empty file, and replaces that when the download is complete."""
+        return d.handle is None and (d.path is None or self.browser.is_final(d.path)) and os.fstat(d.fd).st_size == 0
+
+    def about(self, d):
+        with self.lock:
+            return dict(self.known.get(d.id) or {"name": "", "state": "", "total": 0})
+
+    def name_of(self, d):
+        """What the user knows it by, or nothing yet."""
+        name = d.path and self.browser.final_name(d.path) or self.about(d)["name"]
+        return sgi_name(name) if name else ""
+
+    def start(self, d):
+        name = self.name_of(d) or f"download-{d.number}"
+        for n in range(100):
+            d.part = "/downloads/" + numbered(name + ".part", n)
+            try:
+                kind, body = self.sftp.now(OPEN, text(d.part) + struct.pack(">II", WANT_WRITE | WANT_NEW | WANT_ONLY_NEW, 0))
+            except Failed as e:
+                if str(e) != "exists":
+                    raise
+                continue
+            if kind != HANDLE:
+                raise Gone
+            d.handle = body
+            return
+        raise Failed("exists")
+
+    def show(self, d, state, have=None):
+        d.shown = self.clock()
+        name = self.name_of(d) or "download"
+        have = d.saved if have is None else have
+        self.sftp.ask(EXTENDED, text("progress@bttf") + text(name) + struct.pack(
+            ">III", min(have >> 10, 2**32 - 1), min(self.about(d)["total"] >> 10, 2**32 - 1), state), lambda *_: None)
+
+    def finish(self, d):
+        """Everything is on the SGI. Give it its name there, and delete ours."""
+        self.sftp.now(CLOSE, d.handle)
+        d.handle = None
+        name = sgi_name(d.path)
+        for n in range(1000):
+            try:
+                self.sftp.now(RENAME, text(d.part) + text("/downloads/" + numbered(name, n)))
+                break
+            except Failed as e:
+                if str(e) != "exists":
+                    raise
+        else:
+            raise Failed("exists")
+        self.show(d, SAVED)
+        self.drop(d)
+
+    def abandon(self, d, state):
+        """The user cancelled it, or it can't be saved."""
+        for kind, body in ((CLOSE, d.handle), (REMOVE, text(d.part or ""))):
+            if body and d.part and (kind != CLOSE or d.handle):
+                try:
+                    self.sftp.now(kind, body)
+                except Failed:
+                    pass
+        self.show(d, state)
+        self.drop(d)
+
+    def drop(self, d):
+        if d.path:
+            try:
+                # The browser may have put another file there since we looked.
+                s = os.stat(self.folder / d.path, follow_symlinks=False)
+                if (s.st_dev, s.st_ino) == d.key:
+                    os.unlink(self.folder / d.path)
+            except OSError:
+                pass
+        os.close(d.fd)
+        self.files.pop(d.key, None)
+
+    def step(self):
+        """Do what can be done now. Return whether something is still to be sent."""
+        self.look()
+        busy, behind = False, 0
+        for d in list(self.files.values()):
+            size = os.fstat(d.fd).st_size
+            if self.only_a_name(d):
+                if os.fstat(d.fd).st_nlink == 0:
+                    self.drop(d)
+                    continue
+                d.found = d.found or self.clock()
+                with self.lock:
+                    running = any(k["state"] == "in_progress" for k in self.known.values())
+                if d.path is None or running or self.clock() - d.found < EMPTY_SECONDS:
+                    continue  # Else it is a download that is really empty.
+            try:
+                if d.problem is None and d.path is None:
+                    # Gone, unless it was being renamed just when we looked.
+                    if os.fstat(d.fd).st_nlink == 0:
+                        self.abandon(d, CANCELLED)
+                    continue
+                if d.problem is not None:
+                    raise Failed(d.problem)
+                if d.handle is None:
+                    d.found = d.found or self.clock()
+                    if not self.name_of(d) and self.clock() - d.found < NAME_SECONDS:
+                        behind += size
+                        continue
+                    self.start(d)
+                while d.sent < size and len(self.sftp.waiting) < MOST_WAITING:
+                    data = os.pread(d.fd, min(PIECE, size - d.sent), d.sent)
+                    if not data:
+                        break
+                    at = d.sent
+                    self.sftp.ask(WRITE, d.handle + struct.pack(">Q", at) + text(data),
+                                  lambda problem, *_, d=d, at=at, n=len(data): d.saved_piece(at, n, problem))
+                    d.sent += len(data)
+                    if len(self.files) > 1:
+                        break  # The others get their turn.
+                busy |= d.sent < size
+                behind += size - d.saved
+                if d.saved == size and self.browser.is_final(d.path) and self.about(d)["state"] in ("", "complete"):
+                    if os.fstat(d.fd).st_size == size:
+                        self.finish(d)
+                elif self.clock() - d.shown > PROGRESS_SECONDS:
+                    self.show(d, ARRIVING)
+            except Failed as e:
+                print(f"send-files: the SGI could not save a download: {e}", file=sys.stderr, flush=True)
+                self.abandon(d, FAILED)
+        if behind > HOLD and not self.holding:
+            self.holding = True
+            self.tell({"hold": True})
+        elif behind < GO_ON and self.holding:
+            self.holding = False
+            self.tell({"hold": False})
+        return busy
+
+    def forget(self):
+        """The SGI is gone. Nothing stays here."""
+        self.tell({"cancel": True})
+        for d in list(self.files.values()):
+            self.drop(d)
+        empty(self.folder)
+        try:
+            os.rmdir(self.folder)
+        except OSError:
+            pass
+
+
+def empty(folder=FOLDER):
+    """An empty folder that only we can read."""
+    try:
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        s = os.lstat(folder)
+        if not stat.S_ISDIR(s.st_mode) or s.st_uid != os.getuid():
+            raise
+    os.chmod(folder, 0o700)
+    for e in os.scandir(folder):
+        if not e.is_dir(follow_symlinks=False):
+            os.unlink(e.path)
+
+
+class Extension:
+    """The other end of what main() passes on."""
+
+    def __init__(self, path=STATE / "socket"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+        self.server = socket.socket(socket.AF_UNIX)
+        self.server.bind(str(path))
+        os.chmod(path, 0o600)
+        self.server.listen(2)
+        self.conn = None
+        self.last = {}          # what a new extension has to know
+        self.hear = lambda message: None
+        self.lock = threading.Lock()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def tell(self, message):
+        with self.lock:
+            self.last = message
+            self.send(message)
+
+    def send(self, message):
+        data = json.dumps(message).encode()
+        try:
+            if self.conn:
+                self.conn.sendall(struct.pack("=I", len(data)) + data)
+        except OSError:
+            pass
+
+    def run(self):
+        while True:
+            conn = self.server.accept()[0]
+            with self.lock:
+                self.conn = conn
+                if self.last:
+                    self.send(self.last)
+            for message in messages(conn.recv):
+                self.hear(message)
+            with self.lock:
+                self.conn = None
+            conn.close()
+
+
+def messages(read):
+    data = b""
+    while True:
+        try:
+            fresh = read(65536)
+        except OSError:
+            return
+        if not fresh:
+            return
+        data += fresh
+        while len(data) >= 4:
+            size = struct.unpack("=I", data[:4])[0]
+            if size > MAX_MESSAGE:
+                return
+            if len(data) < 4 + size:
+                break
+            try:
+                yield json.loads(data[4:4 + size])
+            except ValueError:
+                pass
+            data = data[4 + size:]
+
+
+class Link:
+    """One SGI's file connection, from its first message to its end. With keep, the browser's data is on that SGI."""
+
+    def __init__(self, conn, launch, extension, folder=FOLDER, keep=False, keep_cache=True, data_folder=borrowed.FOLDER):
+        self.conn, self.launch, self.extension, self.folder = conn, launch, extension, folder
+        self.keep, self.keep_cache, self.data_folder = keep, keep_cache, data_folder
+        self.patience = DEAD_SECONDS        # The heartbeat may ask for more.
+        self.data = None
+        self.ready = threading.Event()      # The data is here, or never will be: see "loaded".
+        self.loaded = False
+        self.used = self.begun = False      # A browser runs with the data, and the SGI knows.
+        self.closing = None                 # Set by give_back(): whether the user closed the browser.
+        self.given_back = threading.Event()
+        self.complete = False               # The SGI has everything.
+        self.ended = threading.Event()
+        self.finished = threading.Event()
+
+    def run(self):
+        """Returns when the SGI is gone, or after end()."""
+        downloads = None
+        try:
+            empty(self.folder)
+            sftp = Sftp(self.conn)
+            sftp.patience = lambda: self.patience
+            downloads = Downloads(sftp, self.extension.tell, self.folder)
+            self.extension.hear = downloads.hear
+            self.extension.tell({"hold": False})
+            if self.keep:
+                self.data = borrowed.Data(sftp, Failed, self.data_folder)
+                self.data.load()
+                self.loaded = True
+                self.ready.set()
+            while not self.ended.is_set():
+                busy = downloads.step()
+                if self.loaded and not self.given_back.is_set():
+                    self.data_step()
+                full = len(sftp.waiting) >= MOST_WAITING
+                sftp.answers(0.5 if full else 0 if busy else 0.05 if downloads.files else 0.1)
+        except Gone:
+            pass
+        except (Failed, borrowed.TooMuch, OSError, struct.error) as e:
+            print(f"send-files: could not use the browser's data: {type(e).__name__}", file=sys.stderr, flush=True)
+        finally:
+            self.ready.set()
+            self.given_back.set()
+            if downloads:
+                downloads.forget()
+            self.conn.close()
+
+    def data_step(self):
+        try:
+            if not self.used:
+                return
+            if not self.begun:
+                self.data.begin()
+                self.begun = True
+            if self.closing is None:
+                self.data.step()
+            else:
+                self.data.finish(self.closing)
+                self.complete = True
+                self.given_back.set()
+        except Failed as e:
+            print(f"send-files: the SGI could not save the browser's data: {e}", file=sys.stderr, flush=True)
+            self.data.tell_failure()
+            if self.closing is not None:
+                self.given_back.set()
+
+    def give_back(self, by_user, seconds):
+        """The browser has closed: send the rest of its data. Return whether the SGI has it all."""
+        if self.closing is None:
+            self.closing = by_user
+        self.given_back.wait(seconds)
+        return self.complete
+
+    def end(self):
+        self.ended.set()
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def main():
+    """Between Chromium's extension and serve-client."""
+    conn = socket.socket(socket.AF_UNIX)
+    conn.connect(str(STATE / "socket"))
+    pairs = {0: lambda d: conn.sendall(d), conn.fileno(): lambda d: os.write(1, d)}
+    while True:
+        for fd in select.select(list(pairs), [], [])[0]:
+            data = os.read(fd, 65536)
+            if not data:
+                return
+            pairs[fd](data)
+
+
+if __name__ == "__main__":
+    main()

@@ -54,13 +54,17 @@ COPY --from=vnc /Xtigervnc /usr/bin/Xtigervnc
 COPY --from=gate /bttf-gate /usr/local/bin/bttf-gate
 # The Debian source package it was built with, for package/image.
 COPY --from=vnc /vnc-sources /usr/local/share/vnc-sources
-COPY announce-title apply-palette close-windows irix-theme mirror-window pair pick-position \
-	serve-client show-browser show-key start start-chromium watch-sites /usr/local/bin/
+COPY announce-title apply-palette borrow-data close-windows irix-theme mirror-window pair pick-position \
+	send-files serve-client show-browser show-key start start-chromium watch-sites /usr/local/bin/
 COPY key-words /usr/local/share/key-words
 COPY one-window /usr/local/share/one-window
+COPY saving /usr/local/share/saving
 # Its ID comes from this path, and open-sites-host.json has it: see watch-sites.
 COPY open-sites /usr/local/share/open-sites
 COPY open-sites-host.json /etc/chromium/native-messaging-hosts/bttf.sites.json
+# The same goes for this one: see send-files.
+COPY downloads /usr/local/share/downloads
+COPY downloads-host.json /etc/chromium/native-messaging-hosts/bttf.downloads.json
 # See COMPROMISES.md for the reasons.
 COPY policies.json /etc/chromium/policies/managed/bttf.json
 COPY palettes/default.palette /etc/irix-theme/palette

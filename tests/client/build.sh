@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build the client on Linux, for the tests. Runs in their stand-in SGI, which has the viewer's
 # sources in /src and this repo in /repo. Makes w/bttf, and w/bttf-viewer.
+# With a file .sanitize in the repo, our own code checks its use of memory while it runs, and reports to /tmp/asan.PID.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 littlejackal
 set -e
@@ -16,4 +17,8 @@ wait
 cd ..
 secure=/repo/server/secure
 gcc -O2 -w -c -I$secure/monocypher $secure/secure.c $secure/cipher.c $secure/monocypher/monocypher.c
-gcc -std=gnu89 -O1 -Wall -I$secure -DSCHEMES="\"$HOME/schemes\"" -o bttf /repo/client/*.c secure.o cipher.o monocypher.o part/*.o -lXm -lXmu -lXt -lXext -lX11 -ljpeg -lz -lm
+if [ -e /repo/.sanitize ]; then
+	sanitize="-g -fno-omit-frame-pointer -fsanitize=address,undefined asan.c"
+	echo 'const char *__asan_default_options(void) { return "log_path=/tmp/asan:exitcode=0:fast_unwind_on_malloc=0"; }' > asan.c
+fi
+gcc -std=gnu89 -O1 -Wall ${sanitize:-} -I$secure -DSCHEMES="\"$HOME/schemes\"" -o bttf /repo/client/*.c secure.o cipher.o monocypher.o part/*.o -lXm -lXmu -lXt -lXext -lX11 -ljpeg -lz -lm

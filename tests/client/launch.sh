@@ -78,7 +78,7 @@ scheme Two <<'P'
 P
 named() { docker exec wl-browser sh -c 'for p in /proc/[0-9]*; do tr "\\0" "\\n" < $p/cmdline; done 2>/dev/null | grep -c "^--user-agent=Mozilla.*Chrome/[1-9][0-9]*\.0\.0\.0 .*BTTF"' | sed 's/^[1-9].*/yes/' || true; }
 check "names BTTF to websites" "$(named)" yes
-sgi sh -c 'printf "Size: 1024x768\nNameBTTF: no\n" >> .bttf-client'
+sgi sh -c 'printf "Size: 1024x768\nNameBTTF: no\n" >> .bttf/bttf-client.conf'
 docker exec -d -e DISPLAY=:0 wl-sgi sh -c 'w/bttf > second.log 2>&1; echo "exit $?" >> second.log'
 sleep 6
 check "replaces the first window, resized" "$(wait_window)" "First page - Chromium 1024x768"
@@ -123,7 +123,7 @@ visit() { sgi xdotool key ctrl+l; sleep 0.5; sgi xdotool type http://127.0.0.1:8
 visit
 check "a site doesn't know us yet" "$(window)" "stranger - Chromium 1024x768"
 sgi pkill -KILL -f '^bttf|w/bttf'; sleep 3
-check "a client that disappears leaves the browser running" "$(running)" running
+check "a client that disappears leaves the browser running for a while" "$(running)" running
 same=$(browser_pid); start third
 check "and its pages are still there" "$(wait_window)" "stranger - Chromium 1024x768"
 check "in the same browser" "$(browser_pid)" "$same"

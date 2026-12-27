@@ -49,10 +49,12 @@
 #include <Xm/TextF.h>
 #include <Xm/ToggleB.h>
 
+#include "config.h"
+#include "downloads.h"
+#include "files.h"
 #include "sites.h"
 #include "version.h"
 
-#define CONFIG ".bttf-client"
 #define LINE 512                /* the launcher's limit for a line */
 #define PATHLEN 1024
 
@@ -77,6 +79,13 @@ static int from_child = -1;     /* what the launcher and the viewer print */
 static XtInputId input;
 static char said[LINE];         /* the launcher's last message */
 static int leaving = 0;
+static int restarting = 0;      /* the browser, for settings that need it */
+static char files_here[2 * LINE], files_wanted[2 * LINE]; /* where downloads and data go now, and by the settings */
+
+/* Downloads that are on their way to this SGI, as the launcher prints them: see files.c. */
+#define DOWNLOADS 8
+static struct { char name[LINE]; unsigned int have, total; int used; } downloading[DOWNLOADS];
+static XtIntervalId said_saved = 0;
 static char launch[33];         /* names this connection, so that we close no newer one */
 
 /* The fields of the status bar. */
@@ -135,8 +144,8 @@ static int is_line(const char *line, const char *name)
     return !strncmp(line, name, length) && line[length] == ':';
 }
 
-/* The first word of a setting, or "" if the file doesn't have it. */
-static void read_line(const char *name, char word[LINE])
+/* What a setting holds, as "form" reads it, or "" if the file doesn't have it. */
+static void read_form(const char *name, const char *form, char word[LINE])
 {
     char line[LINE];
     FILE *f = fopen(path, "r");
@@ -145,9 +154,15 @@ static void read_line(const char *name, char word[LINE])
     if (!f)
         return;
     while (fgets(line, sizeof line, f))
-        if (is_line(line, name) && sscanf(line + strlen(name) + 1, "%s", word) != 1)
+        if (is_line(line, name) && sscanf(line + strlen(name) + 1, form, word) != 1)
             word[0] = 0;
     fclose(f);
+}
+
+/* The first word of a setting. */
+static void read_line(const char *name, char word[LINE])
+{
+    read_form(name, "%s", word);
 }
 
 static int wants_bar(void)
@@ -163,6 +178,15 @@ static int wants_warning(void)
     char word[LINE];
 
     read_line("MemoryWarning", word);
+    return strcmp(word, "no") != 0;
+}
+
+/* Whether the window with the downloads opens when one starts. */
+int opens_downloads(void)
+{
+    char word[LINE];
+
+    read_line("OpenDownloads", word);
     return strcmp(word, "no") != 0;
 }
 
@@ -294,7 +318,7 @@ static void set_title(const char *title)
 
 static const char *version = VERSION;
 
-static void information(const char *title, const char *text)
+void information(const char *title, const char *text)
 {
     static Widget box;
     XmString s = text_of(text);
@@ -349,7 +373,7 @@ static void quit(Widget w, XtPointer data, XtPointer call)
     exit(0);
 }
 
-static void retry(Widget w, XtPointer data, XtPointer call)
+static void connect_again(Widget w, XtPointer data, XtPointer call)
 {
     start();
 }
@@ -361,14 +385,14 @@ static void show_failure(const char *text)
 
     if (!box) {
         box = XmCreateErrorDialog(top, "error", NULL, 0);
-        again = text_of("Retry");
+        again = text_of("Connect Again");
         close_it = text_of("Exit");
         XtVaSetValues(XtParent(box), XmNtitle, "BTTF : Error", NULL);
         XtVaSetValues(box, XmNokLabelString, again, XmNcancelLabelString, close_it, NULL);
         XmStringFree(again);
         XmStringFree(close_it);
         XtUnmanageChild(XmMessageBoxGetChild(box, XmDIALOG_HELP_BUTTON));
-        XtAddCallback(box, XmNokCallback, retry, NULL);
+        XtAddCallback(box, XmNokCallback, connect_again, NULL);
         XtAddCallback(box, XmNcancelCallback, quit, NULL);
     }
     XtVaSetValues(box, XmNmessageString, s, NULL);
@@ -376,10 +400,117 @@ static void show_failure(const char *text)
     XtManageChild(box);
 }
 
+/* ---- a lost server ---- */
+
+#define TRIES 6                 /* to connect again, as a server that has just started may not be ready */
+
+static time_t lost_at = 0;      /* when the server was last heard, or 0 while it is there */
+static int kept_seconds = 0;    /* how long the server keeps the browser open, or 0 if it doesn't say */
+static int server_stopped, reconnecting = 0, tries = 0;
+static Widget lost_box = NULL;
+static XtIntervalId counting = 0;
+
+/* Say what is going on, and count. The launcher looks for the server, see watch() in bttf-client.c. */
+static void show_lost(XtPointer data, XtIntervalId *id)
+{
+    char text[2 * LINE], word[LINE];
+    long gone = (long)(time(NULL) - lost_at), left = kept_seconds - gone;
+    int n;
+    XmString s;
+
+    counting = XtAppAddTimeOut(app, 1000, show_lost, NULL);
+    if (reconnecting)
+        sprintf(text, "The server on %.200s is there again.\n\nConnecting to it...", host);
+    else if (server_stopped)
+        sprintf(text, "The server on %.200s stopped %ld second%s ago.\n\n"
+                      "BTTF connects again by itself when it runs.", host, gone, gone == 1 ? "" : "s");
+    else {
+        n = sprintf(text, "Nothing has come from the server on %.200s for %ld seconds.\n"
+                          "BTTF connects again by itself when it answers.\n\n", host, gone);
+        read_line("BrowserData", word);
+        if (!kept_seconds)
+            strcpy(text + n, "Your tabs open again then.");
+        else if (left <= 0)
+            strcpy(text + n, "The server closes the browser about now. Your tabs open again later.");
+        else if (!strcmp(word, "sgi"))
+            sprintf(text + n, "The server deletes its copy of your data in %ld second%s. Your tabs open again later.",
+                    left, left == 1 ? "" : "s");
+        else
+            sprintf(text + n, "The server keeps your pages open for another %ld second%s.", left, left == 1 ? "" : "s");
+    }
+    s = text_of(text);
+    XtVaSetValues(lost_box, XmNmessageString, s, NULL);
+    XmStringFree(s);
+}
+
+static void end_lost(void)
+{
+    if (counting)
+        XtRemoveTimeOut(counting);
+    counting = 0;
+    lost_at = 0;
+    reconnecting = 0;
+    if (lost_box)
+        XtUnmanageChild(lost_box);
+}
+
+/* "server: silent N", "stopped N", "still" or "back" */
+static void hear_server(const char *line)
+{
+    XmString s;
+    long gone = 0;
+    int kept = 0;
+
+    if (leaving)
+        return;
+    if (!strcmp(line, "still")) {
+        end_lost();
+        show_field(STATE, "");
+        return;
+    }
+    if (!strcmp(line, "back")) {
+        reconnecting = 1;       /* ended() goes on */
+        tries = 0;
+    } else {
+        if (sscanf(line, "%*s %ld %d", &gone, &kept) < 1 || gone < 0)
+            return;
+        kept_seconds = kept;
+        server_stopped = !strncmp(line, "stopped", 7);
+        reconnecting = 0;
+        lost_at = time(NULL) - gone;
+        show_field(STATE, server_stopped ? "The server stopped" : "Session interrupted");
+        show_field(UPDATES, "");
+        show_field(RATE, "");
+    }
+    if (!lost_at)
+        lost_at = time(NULL);
+    if (!lost_box) {
+        lost_box = XmCreateWarningDialog(top, "lost", NULL, 0);
+        s = text_of("Exit");
+        XtVaSetValues(XtParent(lost_box), XmNtitle, "BTTF : Session Interrupted", NULL);
+        XtVaSetValues(lost_box, XmNokLabelString, s, XmNautoUnmanage, False, NULL);
+        XmStringFree(s);
+        XtUnmanageChild(XmMessageBoxGetChild(lost_box, XmDIALOG_CANCEL_BUTTON));
+        XtUnmanageChild(XmMessageBoxGetChild(lost_box, XmDIALOG_HELP_BUTTON));
+        XtAddCallback(lost_box, XmNokCallback, quit, NULL);
+    }
+    if (counting)
+        XtRemoveTimeOut(counting);
+    show_lost(NULL, NULL);
+    XtManageChild(lost_box);
+}
+
+static void start_once_more(XtPointer data, XtIntervalId *id)
+{
+    if (reconnecting && !leaving && !child)
+        start();
+}
+
 /* Both have ended: the browser quit, another SGI took over, or it went wrong. */
 static void show_memory(int percent);
 static void show_padlock(int how);
 static void show_site(const char *site, int forced);
+static void forget_downloads(void);
 
 static void ended(void)
 {
@@ -392,12 +523,25 @@ static void ended(void)
         ;
     child = 0;
     viewer = None;
+    forget_downloads();
+    if (restarting && !leaving) {
+        start();
+        return;
+    }
+    if (reconnecting && !leaving && tries < TRIES) {
+        if (tries++)
+            XtAppAddTimeOut(app, 3000, start_once_more, NULL);
+        else
+            start();
+        return;
+    }
     if (leaving || (WIFEXITED(status) && !WEXITSTATUS(status))) {
         save_size();
         if (leaving)                    /* else the browser quit, or another window took over */
             close_browser();
         exit(0);
     }
+    end_lost();
     show_field(STATE, "Not connected");
     show_field(UPDATES, "");
     show_field(RATE, "");
@@ -407,6 +551,147 @@ static void ended(void)
     show_site("", 0);
     stopped = -1;
     show_failure(said[0] ? said : "The browser could not be opened.");
+}
+
+/* ---- downloads ---- */
+
+static void saved_long_ago(XtPointer data, XtIntervalId *id)
+{
+    said_saved = 0;
+    show_field(STATE, "");
+}
+
+static void show_downloads(const char *news)
+{
+    char text[2 * LINE];
+    int i, count = 0, last = 0;
+
+    if (viewer == None)
+        return;                         /* the field has something more important to say */
+    for (i = 0; i < DOWNLOADS; i++)
+        if (downloading[i].used) {
+            count++;
+            last = i;
+        }
+    if (said_saved)
+        XtRemoveTimeOut(said_saved);
+    said_saved = 0;
+    text[0] = 0;
+    if (count > 1)
+        sprintf(text, "Saving %d files", count);
+    else if (count && downloading[last].total)
+        sprintf(text, "Saving %.200s: %.0f%%", downloading[last].name,
+                100.0 * downloading[last].have / downloading[last].total);
+    else if (count)
+        sprintf(text, "Saving %.200s: %.1f MB", downloading[last].name, downloading[last].have / 1024.0);
+    else if (news) {
+        strcpy(text, news);
+        said_saved = XtAppAddTimeOut(app, 8000, saved_long_ago, NULL);
+    }
+    show_field(STATE, text);
+}
+
+static void forget_downloads(void)
+{
+    memset(downloading, 0, sizeof downloading);
+    downloads_end(FILES_CANCELLED);
+    if (said_saved)
+        XtRemoveTimeOut(said_saved);
+    said_saved = 0;
+}
+
+static int any_download(void)
+{
+    int i;
+
+    for (i = 0; i < DOWNLOADS; i++)
+        if (downloading[i].used)
+            return 1;
+    return 0;
+}
+
+/* "download: STATE KB KB NAME", or "download: folder PATH", "as NAME", "off", "apart" or "lost" */
+static void hear_download(const char *line)
+{
+    static char saved_as[LINE];
+    char news[LINE + 100];
+    unsigned int have, total;
+    int state, at = 0, i, spare = -1;
+
+    if (!strncmp(line, "folder ", 7)) {
+        downloads_folder(line + 7);
+        return;
+    }
+    if (!strncmp(line, "as ", 3)) {
+        strcpy(saved_as, line + 3);
+        return;
+    }
+    if (!strcmp(line, "off")) {
+        information("BTTF : Downloads",
+            "The server can't send downloads to this SGI, so they stay on the server.\n\n"
+            "It may be older than this client, or its second port may not be open.\n"
+            "On the server's PC or Mac, get the newest bttf-server.sh and run:\n"
+            "sh bttf-server.sh update");
+        return;
+    }
+    if (!strcmp(line, "apart")) {
+        information("BTTF : Files",
+            "This server can't use the Files settings, so the browser opened without them.\n\n"
+            "Logins, bookmarks, history and downloads of this session stay on the server.\n"
+            "The browser data on this SGI stays as it is.\n\n"
+            "The server may be older than this client, or its second port may not be open.\n"
+            "On the server's PC or Mac, get the newest bttf-server.sh and run:\n"
+            "sh bttf-server.sh update");
+        return;
+    }
+    if (!strcmp(line, "lost")) {
+        i = any_download();
+        downloads_end(FILES_FAILED);
+        forget_downloads();
+        show_downloads(NULL);
+        if (i)
+            information("BTTF : Downloads", "The connection for files broke, so the download did not finish.");
+        return;
+    }
+    if (sscanf(line, "%d %u %u %n", &state, &have, &total, &at) < 3 || !at)
+        return;
+    if (state == FILES_NOT_KEPT) {
+        information("BTTF : Browser Data", "The browser's data could not be saved on this SGI.\n\nIs its disk full?");
+        return;
+    }
+    line += at;
+    for (i = 0; i < DOWNLOADS && !(downloading[i].used && !strcmp(downloading[i].name, line)); i++)
+        if (!downloading[i].used && spare < 0)
+            spare = i;
+    if (i == DOWNLOADS)
+        i = spare;
+    news[0] = 0;
+    if (i >= 0) {
+        strncpy(downloading[i].name, line, LINE - 1);
+        downloading[i].have = have;
+        downloading[i].total = have <= total ? total : 0;
+        downloading[i].used = state == FILES_ARRIVING;
+    }
+    downloads_news(line, state == FILES_SAVED ? saved_as : "", have, total, state);
+    if (state == FILES_SAVED) {
+        sprintf(news, "Saved %.200s", saved_as[0] ? saved_as : line);
+        saved_as[0] = 0;
+    }
+    show_downloads(news[0] ? news : NULL);
+    if (state == FILES_FAILED) {
+        sprintf(news, "%.200s could not be saved on this SGI.\n\nIs its disk full?", line);
+        information("BTTF : Downloads", news);
+    }
+}
+
+/* What the server can do, for Browser Settings and Product Information: "HOST PORT VERSION FEATURE=1 ..." */
+static void hear_about(const char *text)
+{
+    char old[LINE];
+
+    read_form("Server", " %[^\n]", old);
+    if (strcmp(old, text))
+        save_line("Server", text);
 }
 
 /* Pass on what they print, and remember the launcher's own words. */
@@ -433,7 +718,13 @@ static void hear(XtPointer data, int *fd, XtInputId *id)
         }
         line[n] = 0;
         n = 0;
-        if (!strncmp(line, "bttf:   ", 8)) {    /* more of the last message */
+        if (!strncmp(line, "download: ", 10))
+            hear_download(line + 10);
+        else if (!strncmp(line, "about: ", 7))
+            hear_about(line + 7);
+        else if (!strncmp(line, "server: ", 8))
+            hear_server(line + 8);
+        else if (!strncmp(line, "bttf:   ", 8)) {    /* more of the last message */
             if (strlen(said) + strlen(line + 8) + 2 <= sizeof said)
                 strcat(strcat(said, "\n"), line + 8);
         } else if (!strncmp(line, "bttf: ", 6))
@@ -463,15 +754,35 @@ static void find_pointer(void)
     putenv(variable);
 }
 
+static void read_files_wanted(void)
+{
+    char word[LINE];
+
+    read_line("Downloads", word);
+    strcpy(files_wanted, strcmp(word, "sgi") ? "- " : "sgi ");
+    read_line("BrowserData", word);
+    strcat(files_wanted, strcmp(word, "sgi") ? "- " : "sgi ");
+    if (files_wanted[0] == 's') {
+        read_form("DownloadFolder", " %[^\n]", word);
+        strcat(files_wanted, word);
+    }
+}
+
 static void start(void)
 {
-    static char variable[60];
+    static char variable[60], before[60];
     char window[40], text[LINE];
     int ends[2];
 
     said[0] = 0;
     read_sites();
     sent = sites;               /* the launcher reads the file too */
+    read_files_wanted();
+    strcpy(files_here, files_wanted);
+    downloads_folder("");       /* until the launcher says where */
+    sprintf(before, "BTTF_REPLACES=%s", restarting ? launch : "");
+    putenv(before);             /* so that the server brings the tabs along */
+    restarting = 0;
     sprintf(launch, "%08lx%08lx", (unsigned long)time(NULL) & 0xffffffff,
             (unsigned long)getpid() & 0xffffffff);
     sprintf(variable, "BTTF_LAUNCH=%s", launch);
@@ -505,14 +816,42 @@ static void give_up(XtPointer data, XtIntervalId *id)
     quit(NULL, NULL, NULL);
 }
 
+static void leave(Widget w, XtPointer data, XtPointer call);
+
+static void leave_anyway(Widget w, XtPointer data, XtPointer call)
+{
+    forget_downloads();
+    leave(w, NULL, NULL);
+}
+
+/* A download ends with the browser, so ask first. */
+static void ask_leave(void)
+{
+    static Widget box;
+    XmString s, yes, no;
+
+    if (!box) {
+        box = XmCreateQuestionDialog(top, "question", NULL, 0);
+        s = text_of("A download is still running. Exit anyway?");
+        yes = text_of("Exit");
+        no = text_of("Cancel");
+        XtVaSetValues(XtParent(box), XmNtitle, "BTTF : Exit", NULL);
+        XtVaSetValues(box, XmNmessageString, s, XmNokLabelString, yes, XmNcancelLabelString, no,
+                      XmNdefaultButtonType, XmDIALOG_CANCEL_BUTTON, NULL);
+        XmStringFree(s);
+        XmStringFree(yes);
+        XmStringFree(no);
+        XtUnmanageChild(XmMessageBoxGetChild(box, XmDIALOG_HELP_BUTTON));
+        XtAddCallback(box, XmNokCallback, leave_anyway, NULL);
+    }
+    XtManageChild(box);
+}
+
 /* Ask the viewer to end, as closing its own window would. */
-static void leave(Widget w, XtPointer data, XtPointer call)
+static void close_viewer(void)
 {
     XClientMessageEvent e;
 
-    if (viewer == None || leaving)
-        quit(w, data, call);
-    leaving = 1;
     memset(&e, 0, sizeof e);
     e.type = ClientMessage;
     e.window = viewer;
@@ -521,6 +860,33 @@ static void leave(Widget w, XtPointer data, XtPointer call)
     e.data.l[0] = XmInternAtom(dpy, "WM_DELETE_WINDOW", False);
     e.data.l[1] = CurrentTime;
     XSendEvent(dpy, viewer, False, 0, (XEvent *)&e);
+}
+
+/* Start the browser again if the settings now say something else about files. A running download goes first. */
+static void restart_if_needed(void)
+{
+    char word[LINE];
+
+    if (viewer == None || leaving || restarting || lost_at || !strcmp(files_here, files_wanted) || any_download())
+        return;
+    read_line("Restart", word);
+    if (!strcmp(word, "no"))
+        return;                 /* it counts from the next start */
+    restarting = 1;
+    show_field(STATE, "Restarting the browser");
+    close_viewer();
+}
+
+static void leave(Widget w, XtPointer data, XtPointer call)
+{
+    if (viewer != None && !leaving && !lost_at && any_download()) {
+        ask_leave();
+        return;
+    }
+    if (viewer == None || leaving || lost_at)
+        quit(w, data, call);
+    leaving = 1;
+    close_viewer();
     XtAppAddTimeOut(app, 2000, give_up, NULL);
 }
 
@@ -1059,6 +1425,7 @@ static void adopt(Window w)
         XSetWMColormapWindows(dpy, XtWindow(top), both, 2);
     }
     XMoveResizeWindow(dpy, viewer, 0, 0, picture_w, picture_h);
+    end_lost();
     show_field(STATE, "");              /* the server isn't where the page comes from */
     read_title();
     read_status();
@@ -1074,8 +1441,11 @@ static void area_event(Widget w, XtPointer data, XEvent *event, Boolean *more)
 {
     if (event->type == ReparentNotify && event->xreparent.parent == XtWindow(area))
         adopt(event->xreparent.window);
-    else if (event->type == DestroyNotify && event->xdestroywindow.window == viewer)
+    else if (event->type == DestroyNotify && event->xdestroywindow.window == viewer) {
         viewer = None;
+        if (leaving)
+            quit(NULL, NULL, NULL); /* don't wait for the launcher */
+    }
 }
 
 /*
@@ -1219,10 +1589,12 @@ static void watch_settings(XtPointer data, XtIntervalId *id)
     XtAppAddTimeOut(app, 1000, watch_settings, NULL);
     if (updater > 0)
         send_sites();
+    restart_if_needed();
     if (stat(path, &st) < 0
         || (st.st_ino == last.st_ino && st.st_mtime == last.st_mtime && st.st_size == last.st_size))
         return;
     last = st;
+    read_files_wanted();        /* and restart_if_needed() a second later */
     read_limit();
     read_sites();
     show_enforced();
@@ -1272,6 +1644,28 @@ static void bar_chosen(Widget w, XtPointer data, XtPointer call)
 static void warning_chosen(Widget w, XtPointer data, XtPointer call)
 {
     if (!save_line("MemoryWarning", ((XmToggleButtonCallbackStruct *)call)->set ? "" : "no"))
+        information("BTTF : Information", "The setting could not be saved.");
+}
+
+static Widget downloads_entry;
+
+static void downloads_chosen(Widget w, XtPointer data, XtPointer call)
+{
+    if (((XmToggleButtonCallbackStruct *)call)->set)
+        downloads_open(0);
+    else
+        downloads_close();
+}
+
+/* The window opened by itself, or was closed in its own way. */
+static void downloads_changed(int open)
+{
+    XmToggleButtonSetState(downloads_entry, open, False);
+}
+
+static void opens_chosen(Widget w, XtPointer data, XtPointer call)
+{
+    if (!save_line("OpenDownloads", ((XmToggleButtonCallbackStruct *)call)->set ? "" : "no"))
         information("BTTF : Information", "The setting could not be saved.");
 }
 
@@ -1619,12 +2013,14 @@ static void show_keys(Widget w, XtPointer data, XtPointer call)
 
 static void show_product(Widget w, XtPointer data, XtPointer call)
 {
-    char text[400];
+    char text[400], line[LINE], which[LINE];
 
+    read_form("Server", " %*s %*s %s", which);
+    sprintf(line, "Server: %.100s\n", !strcmp(which, "older") ? "0.6.0 or older" : which);
     sprintf(text, "BTTF: Chromium for IRIX\n"
             "Browse to the Future! ...well, Present.\n\n"
             "Client: %.100s\n"
-            "Commit: " COMMIT, version);
+            "Commit: " COMMIT "\n%s", version, which[0] ? line : "");
     information("BTTF : Product Information", text);
 }
 
@@ -1697,6 +2093,12 @@ static Widget build_menus(void)
     entry(m, "Zoom Out", 'O', "Ctrl+-", send_keys, "Control_L minus");
     entry(m, "Normal Size", 'N', "Ctrl+0", send_keys, "Control_L 0");
     line(m);
+    s = text_of("Downloads");
+    downloads_entry = XtVaCreateManagedWidget("entry", xmToggleButtonWidgetClass, m, XmNlabelString, s,
+                                XmNmnemonic, (KeySym)'D', XmNindicatorType, XmN_OF_MANY,
+                                XmNvisibleWhenOff, True, NULL);
+    XmStringFree(s);
+    XtAddCallback(downloads_entry, XmNvalueChangedCallback, downloads_chosen, NULL);
     s = text_of("Status Bar");
     w = XtVaCreateManagedWidget("entry", xmToggleButtonWidgetClass, m, XmNlabelString, s,
                                 XmNmnemonic, (KeySym)'S', XmNindicatorType, XmN_OF_MANY,
@@ -1717,6 +2119,12 @@ static Widget build_menus(void)
                                 XmNvisibleWhenOff, True, XmNset, wants_warning(), NULL);
     XmStringFree(s);
     XtAddCallback(w, XmNvalueChangedCallback, warning_chosen, NULL);
+    s = text_of("Open Downloads Automatically");
+    w = XtVaCreateManagedWidget("entry", xmToggleButtonWidgetClass, m, XmNlabelString, s,
+                                XmNmnemonic, (KeySym)'D', XmNindicatorType, XmN_OF_MANY,
+                                XmNvisibleWhenOff, True, XmNset, opens_downloads(), NULL);
+    XmStringFree(s);
+    XtAddCallback(w, XmNvalueChangedCallback, opens_chosen, NULL);
     secret = XmCreatePulldownMenu(m, "menu", NULL, 0);
     submenu(m, "Display Encryption", 'E', secret);
     s = text_of("Display Encryption On");
@@ -1967,6 +2375,7 @@ int window_main(int argc, char **argv)
     XmAddWMProtocolCallback(top, XmInternAtom(dpy, "WM_DELETE_WINDOW", False), leave, NULL);
     read_limit();
     build();
+    downloads_setup(top, path, downloads_changed);
     XtRealizeWidget(top);
     fit_bar();
     limit_size();

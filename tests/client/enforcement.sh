@@ -51,7 +51,7 @@ press() { for k in "$@"; do sgi xdotool key "$k"; sleep 0.4; done; }
 alt() { sgi sh -c "xdotool keydown alt; sleep 0.2; xdotool keydown $1; sleep 0.2; xdotool keyup $1; sleep 0.2; xdotool keyup alt; sleep 0.3"; }
 dialogs() { sgi xdotool search --onlyvisible --name "^BTTF : $1\$" 2>/dev/null | wc -l | tr -d ' '; }
 sealed() { sgi sh -c 'xprop -id $(xwininfo -root -tree | grep "\"bttf-viewer\"" | grep -v " 1x1+" | awk "{print \$1}") _BTTF_ENCRYPTION' | sed 's/.*= "\(.*\)"/\1/'; }
-list() { echo $(sgi sed -n 's/^Enforced: //p' .bttf-client); }
+list() { echo $(sgi sed -n 's/^Enforced: //p' .bttf/bttf-client.conf); }
 served() { echo $(docker exec $n-browser cat /home/browser/.config/bttf-sites/list); }
 # How often a colour is at the left of the status bar.
 left() { sgi sh -c 'import -silent -window $(xdotool search --class BttfClient | tail -1) -gravity southwest -crop 60x26+0+0 -depth 8 -format %c histogram:info:- | grep -c -i "'"$1"'"' || true; }
@@ -65,7 +65,7 @@ colours=; [ "${screen##*x}" != 24 ] || colours=yes
 
 sgi /repo/tests/client/build.sh
 sgi w/bttf -setup $n-browser < "$t/key" >/dev/null
-sgi sh -c 'printf "Warned: yes\nEncryption: none\nOther: kept\n" >> .bttf-client'
+sgi sh -c 'printf "Warned: yes\nEncryption: none\nOther: kept\n" >> .bttf/bttf-client.conf'
 docker exec -d -e DISPLAY=:0 $n-sgi sh -c 'w/bttf > log 2>&1; echo "exit $?" >> log'
 for _ in $(seq 60); do [ -z "$(window bttf-viewer || true)" ] || break; sleep 1; done; sleep 4
 check "a site that isn't listed follows the switch" "$(title), $(sealed)" "Plain - BTTF, 0"
@@ -82,12 +82,12 @@ check "the picture is encrypted now" "$(sealed)" 1
 [ -z "$colours" ] || check "the slider is a paler green" "$(left '#FF0000') $(left '#00B000') $(pale)" "0 0 1"
 [ -z "$colours" ] || check "and its padlock is grey" "$(left '#000000')" 0
 click 15
-check "and a click on the switch does nothing" "$(sealed), $(sgi grep -c '^Encryption: none' .bttf-client)" "1, 1"
+check "and a click on the switch does nothing" "$(sealed), $(sgi grep -c '^Encryption: none' .bttf/bttf-client.conf)" "1, 1"
 click 55
 check "nor on the button" "$(dialogs "Add Site")" 0
 over; alt o; press e e; sleep 0.5; shot menu; press Escape Escape Escape Escape
 alt o; press e o; sleep 1; press Escape Escape Escape
-check "nor in the menu" "$(sealed), $(sgi grep -c '^Encryption: none' .bttf-client)" "1, 1"
+check "nor in the menu" "$(sealed), $(sgi grep -c '^Encryption: none' .bttf/bttf-client.conf)" "1, 1"
 
 echo "--- going there and back"
 page p; sleep 1.5; shot back
@@ -115,9 +115,9 @@ w=$(sgi xdotool search --onlyvisible --name "^BTTF : Edit Enforcement List$" | t
 type_there() { sgi xdotool type --delay 40 "$1"; sleep 0.3; }
 type_there "https://WWW.Listed.test:8099/x"; shot edit; press Return; sleep 3
 check "it takes a pasted address" "$(list), $(served), $(sealed)" "www.listed.test, www.listed.test, 1"
-sgi sh -c 'printf "Enforced: plain.test\nEnforced: not a..site\n" >> .bttf-client'; sleep 4
+sgi sh -c 'printf "Enforced: plain.test\nEnforced: not a..site\n" >> .bttf/bttf-client.conf'; sleep 4
 check "a line added by hand counts, a bad one doesn't" "$(served)" "www.listed.test plain.test"
-check "the other settings are kept" "$(sgi grep -c '^Other: kept\|^Key: \|^Encryption: none' .bttf-client) $(sgi stat -c %a .bttf-client)" "3 600"
+check "the other settings are kept" "$(sgi grep -c '^Other: kept\|^Key: \|^Encryption: none' .bttf/bttf-client.conf) $(sgi stat -c %a .bttf/bttf-client.conf)" "3 600"
 
 echo "--- another start"
 sgi pkill -f '^bttf' || true; sgi pkill bttf || true; sleep 2

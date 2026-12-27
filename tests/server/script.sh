@@ -1,7 +1,7 @@
 #!/bin/bash
 # Starts the image in the two ways that the README offers, from the finished package.
 # usage: tests/server/script.sh IMAGE PACKAGE     PACKAGE is a folder that package/make-package.sh made
-# It needs port 5902, and stops if there is a container or key called bttf-server already.
+# It needs ports 5902 and 5903, and stops if there is a container or key called bttf-server already.
 # Without the compose command it skips that part.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 littlejackal
@@ -55,7 +55,7 @@ docker rm -f bttf-server >/dev/null
 mkdir -m 777 "$t/my files"
 PAIR_MINUTES=unlimited DOWNLOADS="$t/my files" sh bttf-server.sh start 127.0.0.1 > "$t/one"
 check "downloads go to a chosen folder" "$(saved try "$t/my files") $(grep -c "^Downloads go to $t/my files" "$t/one")" "hello 1"
-check "listens on one address only" "$(docker port bttf-server | sed 's/.*-> //' | sort | tr '\n' ' ')" "127.0.0.1:5902 "
+check "listens on one address only" "$(docker port bttf-server | sed 's/.*-> //' | sort | tr '\n' ' ')" "127.0.0.1:5902 127.0.0.1:5903 "
 check "a new container keeps the key" "$(key "$t/one")" "$key"
 check "and can wait without a limit" "$(grep -c "no time limit" "$t/one")" 1
 

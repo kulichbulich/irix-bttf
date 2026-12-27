@@ -8,7 +8,7 @@ usage: serve-client [--check] VNC_PASSWORD_FILE [CHROMIUM_ARGS...]
 The key is on standard input, a file that only root may open. This program and
 the browser run as another user, so the browser can't show the key.
 
-It listens inside the container only. bttf-gate (secure/gate.c) has the open port, 5902, and passes on
+It listens inside the container only. bttf-gate (secure/gate.c) has the open ports, 5902 and 5903, and passes on
 what clients with the key send over its encrypted connection. One connection per launch, inside that one:
 
     server: WHISPERER 3 NONCE      3 is the PROTOCOL below
@@ -16,10 +16,35 @@ what clients with the key send over its encrypted connection. One connection per
             BODY                   "Name: value" lines, at most 32 KB
     server: OK WIDTHxHEIGHT        or: NO reason
 
+With "About: yes" in BODY the answer goes on with the server's version and with what it can do beyond 0.6.0, FEATURES below:
+"OK 1280x960 0.7.0 files=1 heartbeat=1". Each has versions of its own, like an API, and the server lists all that it still
+speaks, as in "files=1,2". A new one is for a change that an older half can't ignore. The client uses the newest that both
+know and will say which, once there is more than one: without a word it means 1. PROTOCOL is only for what all of this needs.
+
 "Launch: ID" names a launch. When the user closes the window, the client sends
 "Close: ID" the same way, and the browser closes, unless a newer launch has
-taken over. The answer is then "OK closed". A client that only disappears leaves
-the browser running, so a broken connection loses no pages.
+taken over. The answer is then "OK closed". When there has been no heartbeat for a
+minute, the client has disappeared: the browser closes too, and unfinished downloads
+are deleted. The next start brings the tabs back.
+
+With "Check: yes" too, the answer to "Close" says what is left here afterwards, as FILES/BYTES:
+"OK closed downloads=0/0 browser=0/0 temporary=0/0 cache=12/34567 own=0/0". "own" is what sessions without the SGI's data keep.
+
+"Downloads: sgi" sends downloads to the SGI. For that the client opens a second connection first, for files. It
+starts the same way, with the word "files" in the MAC instead of "settings", and "Launch: ID" in BODY. After the
+answer "OK files", the server asks the client on it for what it needs: see send-files.
+
+"BrowserData: sgi", in both bodies, keeps the browser's data on the SGI: see borrow-data. Then the browser runs with a
+folder of its own in memory, apart from the data in this container, and closes at once when the client disappears.
+"Replaces: ID" says that the window of that launch starts the browser again for other settings, so its tabs come along.
+"KeepCache: no" in the first one also deletes its cache at the end.
+
+"Heartbeat: ID", with "heartbeat" in the MAC, keeps the connection open. "Ping: SECONDS" and "Wait: SECONDS" say how often
+the client wants to call, and how long the server is to wait for it. The answer "OK heartbeat PING WAIT" has what counts, as
+the server allows only some values. Then the client sends a "." every PING seconds, and the server answers each with a ".".
+When no ping came for WAIT seconds, the client is gone, see above. When the browser has closed or another
+window has taken over, the server sends "e" and hangs up. If that is so from the start, it answers "NO taken" or "NO closed".
+Older clients have no heartbeat: for them, a connected viewer counts instead.
 
 "Enforced: PATTERN" lines are the sites that are always encrypted: see watch-sites. "Update: ID" with such lines
 changes them while that launch is open. The answer is then "OK updated".
@@ -43,14 +68,17 @@ import importlib.util
 import os
 import re
 import secrets
+import select
 import socket
+import stat
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
-ADDRESS = ("127.0.0.1", 5903)
+ADDRESS = ("127.0.0.1", 5904)
+FILES_ADDRESS = ("127.0.0.1", 5905)
 PROTOCOL = 3  # 2: the browser closes with its window. 3: encrypted.
 MAX_BODY = 32768
 RECEIVE_SECONDS = 5
@@ -58,9 +86,21 @@ PASSWORD_SECONDS = int(os.environ.get("PASSWORD_SECONDS", "60"))
 MIN_KEY = 11  # The shortest that "start" makes: three words of three letters.
 COMMAND_SECONDS = 10
 CLOSE_SECONDS = 5
+DEAD_SECONDS = int(os.environ.get("DEAD_SECONDS", "60"))  # Without a heartbeat or a viewer, the client is gone.
+PINGS, WAITS = range(1, 11), range(10, 601)  # What a client may ask for, in seconds.
+END_SECONDS = 1  # How soon a client hears that its browser has closed, at most.
+VIEWER_PORT = 5901
+FEATURES = "files=1 heartbeat=1"
+VERSION = re.sub(r"[^\w.-]", "", os.environ.get("BTTF_VERSION", ""), flags=re.ASCII)[:40] or "development"
+QUIET_SECONDS = 15  # The connection for files says something at least every 10.
+LOAD_SECONDS = 50  # For the browser's data. The client waits a minute for the browser.
+GIVE_BACK_SECONDS = 25
 PR_SET_DUMPABLE = 4
 DISPLAY = ":1"
 NEEDS_RESTART = Path.home() / ".config/irix-look/needs-restart"  # From irix-theme.
+DOWNLOADS = Path.home() / "Downloads"
+OWN_DATA = Path.home() / ".config/chromium"  # The browser's, for clients that don't keep it on their SGI.
+TEMPORARY = ("org.chromium.*", ".org.chromium.*")  # Chromium's own, in /tmp
 DEFAULT_SIZE = (1280, 960)
 MIN_SIZE, MAX_SIZE = (640, 480), (2560, 2048)
 COLOURS = ("BasicBackground", "TextForeground", "TextFieldBackground",
@@ -70,9 +110,17 @@ FONTS = {"helvetica": "Nimbus Sans", "times": "Nimbus Roman", "courier": "Nimbus
 
 
 sys.dont_write_bytecode = True
-loader = importlib.machinery.SourceFileLoader("watch_sites", str(Path(os.path.realpath(__file__)).parent / "watch-sites"))
-sites = importlib.util.module_from_spec(importlib.util.spec_from_loader("watch_sites", loader))
-loader.exec_module(sites)
+
+def load(name):
+    """Another program of this folder, as a module."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(Path(os.path.realpath(__file__)).parent / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+sites, files = load("watch-sites"), load("send-files")
+borrowed = files.borrowed
 
 
 def log(message):
@@ -135,8 +183,22 @@ def parse_name(body, setting):
     return m and m[1]
 
 
-def receive(conn, key, nonce):
-    """Read one request. Return its body, or None if it is not acceptable."""
+def parse_seconds(body, setting, allowed, usual):
+    """A number of seconds, or the nearest one that is allowed."""
+    m = re.search(rb"^%s: (\d{1,6})$" % setting.encode(), body, re.M)
+    return min(max(int(m[1]), allowed[0]), allowed[-1]) if m else usual
+
+
+def wants_downloads(body):
+    return b"Downloads: sgi" in body.split(b"\n")
+
+
+def wants_data(body):
+    return bool(re.search(rb"^BrowserData: sgi$", body, re.M))
+
+
+def receive(conn, key, nonce, purpose=b"settings"):
+    """Read one request. Return its body, or None if it is not acceptable. A heartbeat may come instead of settings."""
     deadline = time.monotonic() + RECEIVE_SECONDS
 
     def more(limit):
@@ -160,7 +222,9 @@ def receive(conn, key, nonce):
     body = b""
     while len(body) < int(m[2]):
         body += more(int(m[2]) - len(body))
-    good = mac(key, b"settings", nonce, body).hexdigest().encode()
+    if purpose == b"settings" and parse_name(body, "Heartbeat"):
+        purpose = b"heartbeat"
+    good = mac(key, purpose, nonce, body).hexdigest().encode()
     return body if hmac.compare_digest(good, m[1]) else None
 
 
@@ -191,6 +255,16 @@ def look_at_start():
         return None
 
 
+def viewers():
+    """How many are connected to the display."""
+    with open("/proc/net/tcp") as f:
+        return sum(1 for line in f if re.match(rf"\s*\d+: \w+:{VIEWER_PORT:04X} \w+:\w+ 01 ", line))
+
+
+class NoData(Exception):
+    """The browser's data didn't come from the SGI."""
+
+
 class Browser:
     def __init__(self, password_file, args):
         self.password_file = password_file
@@ -199,6 +273,15 @@ class Browser:
         self.process = None
         self.palette = None
         self.name_bttf = True  # to websites
+        self.downloads = False  # to the SGI
+        self.link = None  # The file connection, see send-files.
+        self.extension = None
+        self.lost = False  # The last client disappeared, so the next start brings the tabs back.
+        self.seen = 0  # When there was a sign of the client last.
+        self.beating = None  # The launch that has a heartbeat.
+        self.patience = DEAD_SECONDS  # How long to wait for its next ping.
+        self.tabs = None  # To open again with other data, see "Replaces".
+        self.data = None  # The link whose data the running browser uses, or None for this container's own.
         self.started_with = None
         self.launch = 0
         self.opened_by = None  # The client's name for its launch.
@@ -242,13 +325,15 @@ class Browser:
         log("the browser closed")
         with self.lock:
             if self.process is process:  # Not if a launch has replaced it.
+                if self.data:
+                    self.give_back(by_user=process.returncode == 0)
                 self.disconnect()
 
     def stop_if_outdated(self):
         """Close a browser that needs a restart for the new settings. Return whether it did."""
-        if self.started_with == (look_at_start(), self.name_bttf):
+        if self.started_with == (look_at_start(), self.name_bttf, self.downloads):
             return False
-        log("restarting the browser for its new font, scrollbars or name")
+        log("restarting the browser for its new font, scrollbars, name or downloads folder")
         self.stop()
         return True
 
@@ -267,6 +352,122 @@ class Browser:
             self.process.kill()
             self.process.wait(COMMAND_SECONDS)
 
+    def give_back(self, by_user, take_tabs=False):
+        """Close a browser with an SGI's data, send the rest there, and delete it here."""
+        link = self.data
+        if self.process and self.process.poll() is None:
+            self.stop()
+        if take_tabs:
+            self.tabs = borrowed.read_tabs(borrowed.FOLDER)
+        kept = link.give_back(by_user, GIVE_BACK_SECONDS)
+        log("the browser's data is back on the SGI" if kept else "the last changes of the browser's data are lost")
+        self.forget_data(link, keep_cache=kept and link.keep_cache)
+        link.end()
+
+    def forget_data(self, link, keep_cache):
+        self.data = None
+        borrowed.delete(borrowed.FOLDER)
+        for path in (p for form in TEMPORARY for p in Path("/tmp").glob(form)):
+            borrowed.delete(path)  # Only one browser runs here at a time.
+        if keep_cache:
+            (borrowed.CACHE / "open").unlink(missing_ok=True)
+        else:
+            borrowed.delete(borrowed.CACHE)
+
+    def lose(self, link):
+        """The SGI is gone. Leave nothing of its user here."""
+        log("the client is gone, deleting its browser data")
+        self.lock_out()
+        if self.process and self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(COMMAND_SECONDS)
+        self.forget_data(link, keep_cache=False)
+        self.disconnect()
+
+    def unfinished(self):
+        """The downloads that our browser is writing. Others in that folder may be another browser's, on the host."""
+        found = set()
+        for fd in Path("/proc").glob("[0-9]*/fd/*"):
+            try:
+                path = Path(os.readlink(fd))
+            except OSError:
+                continue
+            if path.parent == DOWNLOADS and not files.Chromium.is_final(path.name):
+                found.add(path)
+        return found
+
+    def over(self, launch):
+        """Whether the window of this launch has nothing to show any more, and why."""
+        if self.opened_by != launch:
+            return "taken" if self.opened_by else "closed"
+        return "closed" if not self.process or self.process.poll() is not None else None
+
+    def beat(self, conn, launch, ping=1, wait=DEAD_SECONDS):
+        """Stay with this launch's heartbeat until one side ends it."""
+        with self.lock:  # Not while a browser is starting.
+            why = self.over(launch)
+            if not why:
+                self.seen, self.beating, self.patience = time.monotonic(), launch, wait
+                if self.link:
+                    self.link.patience = max(wait, files.DEAD_SECONDS)
+        if why:
+            conn.sendall(b"NO %s\n" % why.encode())
+            return
+        conn.sendall(b"OK heartbeat %d %d\n" % (ping, wait))
+        heard = time.monotonic()
+        while time.monotonic() - heard < wait:
+            if self.over(launch):
+                conn.sendall(b"e")
+                return
+            if not select.select([conn], [], [], END_SECONDS)[0]:
+                continue
+            pings = conn.recv(64)
+            if not pings:
+                return
+            heard = time.monotonic()
+            if self.opened_by == launch:
+                self.seen = heard
+            conn.sendall(b"." * len(pings))
+
+    def look_for_client(self):
+        """Close the browser when its client has disappeared."""
+        while True:
+            time.sleep(2)
+            with self.lock:
+                if not self.opened_by or not self.process or self.process.poll() is not None \
+                        or (self.beating != self.opened_by and viewers()):
+                    self.seen = time.monotonic()
+                    continue
+                if time.monotonic() - self.seen < (self.patience if self.beating == self.opened_by else DEAD_SECONDS):
+                    continue
+                log("the client is gone, closing the browser")
+                self.opened_by = None
+                self.lock_out()
+                if self.data:
+                    link = self.data
+                    if time.monotonic() - link.data.sftp.heard < QUIET_SECONDS:
+                        self.give_back(by_user=False)  # The files still go through.
+                    else:
+                        self.lose(link)
+                        link.end()
+                    continue
+                unfinished = self.unfinished()
+                self.stop()
+                for path in unfinished:
+                    path.unlink(missing_ok=True)
+                self.lost = True
+
+    def use_data(self, link):
+        """Let the next browser run with this SGI's data. The cache stays if it is the same user's."""
+        self.data = link
+        link.used = True
+        borrowed.CACHE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        user = borrowed.CACHE / "user"
+        if not user.exists() or user.read_bytes() != link.data.user:
+            borrowed.fresh(borrowed.CACHE)
+            user.write_bytes(link.data.user)
+        (borrowed.CACHE / "open").touch()
+
     def close(self, launch):
         """The user closed the window of this launch, so close the browser. The next one starts afresh."""
         with self.lock:
@@ -275,8 +476,12 @@ class Browser:
             self.opened_by = None
             self.lock_out()
             self.disconnect()
-            if self.process and self.process.poll() is None:
+            if self.data:
+                self.give_back(by_user=True)
+            elif self.process and self.process.poll() is None:
                 self.stop()
+            if self.link and self.link.launch == launch:
+                self.link.end()
 
     def update(self, launch, patterns):
         """The user changed the list of sites while the window of this launch is open."""
@@ -286,17 +491,39 @@ class Browser:
             sites.write_list(patterns)
             return True
 
-    def ensure_running(self, may_restart=True):
+    def ensure_running(self, may_restart=True, data=None, same_window=False):
         args = self.args
-        if self.process and self.process.poll() is None:
+        if data:
+            if self.process and self.process.poll() is None:  # with the container's own data
+                if not may_restart:
+                    log("the browser goes on without the SGI's data until its next start")
+                    return
+                self.stop()
+                if same_window:
+                    self.tabs = borrowed.read_tabs(OWN_DATA)
+            self.use_data(data)
+            if self.tabs:
+                borrowed.write_tabs(borrowed.FOLDER, self.tabs)
+            if self.tabs or data.data.interrupted:
+                args = ["--restore-last-session", *(a for a in args if a.startswith("-"))]
+        elif self.process and self.process.poll() is None:
             if not may_restart or not self.stop_if_outdated():
                 return
             # The same tabs again, without one more start page.
             args = ["--restore-last-session", *(a for a in args if a.startswith("-"))]
-        self.started_with = (look_at_start(), self.name_bttf)
+        elif self.tabs or self.lost:
+            if self.tabs:
+                borrowed.write_tabs(OWN_DATA, self.tabs)
+            args = ["--restore-last-session", *(a for a in args if a.startswith("-"))]
+        self.tabs = None
+        if not data:
+            self.lost = False
+        self.started_with = (look_at_start(), self.name_bttf, self.downloads)
         process = self.process = subprocess.Popen(
             ["start-chromium", *args],
-            env={**os.environ, "DISPLAY": DISPLAY, "NAME_BTTF": "yes" if self.name_bttf else "no"})
+            env={**os.environ, "DISPLAY": DISPLAY, "NAME_BTTF": "yes" if self.name_bttf else "no",
+                 "DOWNLOADS_TO": str(files.FOLDER) if self.downloads else "",
+                 "DATA": str(borrowed.FOLDER) if data else "", "CACHE": str(borrowed.CACHE) if data else ""})
         threading.Thread(target=self.watch, args=[process], daemon=True).start()
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and process.poll() is None:
@@ -314,6 +541,47 @@ class Browser:
                        stdout=subprocess.DEVNULL, check=True, timeout=2 * COMMAND_SECONDS)
         self.palette = palette
 
+    def serve_files(self, conn, launch, keep=False, keep_cache=True, replaces=None):
+        """Stay with this SGI's file connection until it ends. A newer one takes over."""
+        with self.lock:
+            old = self.link
+            if self.data:
+                # The user didn't close it, so the tabs come back next time. Or now, if the data goes elsewhere.
+                leaves = not keep and replaces is not None and replaces == self.opened_by
+                self.give_back(by_user=leaves, take_tabs=leaves)
+            if old:
+                old.end()
+                old.finished.wait(COMMAND_SECONDS)
+            if not self.extension:
+                self.extension = files.Extension()
+            link = self.link = files.Link(conn, launch, self.extension, keep=keep, keep_cache=keep_cache)
+        try:
+            link.run()
+        finally:
+            link.finished.set()
+            with self.lock:
+                if self.data is link:
+                    self.lose(link)
+                elif link.keep and not self.data and self.link is link:
+                    borrowed.delete(borrowed.FOLDER)  # No browser has used it.
+                if self.link is link:
+                    self.link = None
+
+    def data_from(self, launch):
+        """The link of this launch, once the browser's data has arrived."""
+        deadline = time.monotonic() + LOAD_SECONDS
+        while True:
+            link = self.link
+            if link and link.keep and link.launch == launch:
+                link.ready.wait(max(0, deadline - time.monotonic()))
+                if link.loaded:
+                    return link
+                break
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.1)
+        raise NoData
+
     def lock_out(self):
         store_password(self.password_file, secrets.token_urlsafe(6).encode())
 
@@ -324,8 +592,18 @@ class Browser:
 
     def prepare(self, body, password):
         size, palette, may_restart, name_bttf = parse_settings(body)
+        data = self.data_from(parse_name(body, "Launch")) if wants_data(body) else None
         with self.lock:
+            if data and data.finished.is_set():
+                raise NoData  # The client has gone meanwhile.
+            replaces = parse_name(body, "Replaces")
+            same_window = replaces is not None and replaces == self.opened_by
+            if not same_window:
+                self.tabs = None
+            if self.data and self.data is not data:
+                self.give_back(by_user=same_window, take_tabs=same_window)
             self.name_bttf = name_bttf
+            self.downloads = wants_downloads(body)
             self.opened_by = parse_name(body, "Launch")
             sites.write_list(parse_enforced(body))  # Before there is anything to see.
             self.lock_out()  # The last launch's password, if its minute isn't over.
@@ -336,13 +614,36 @@ class Browser:
                     step(value)
                 except (OSError, subprocess.SubprocessError, TypeError) as e:
                     log(f"{step.__name__} failed: {type(e).__name__}: {e}")
-            self.ensure_running(may_restart)
+            self.ensure_running(may_restart, data, same_window)
             store_password(self.password_file, password)
+            self.seen = time.monotonic()
             self.launch += 1
             timer = threading.Timer(PASSWORD_SECONDS, self.forget_password, [self.launch])
             timer.daemon = True
             timer.start()
         return size
+
+
+def leftovers():
+    """How many files and bytes are left here, for a client that wants to check. No names: they are private."""
+    def count(*folders, only=None):
+        found = [0, 0]
+        for folder in folders:
+            for path in folder.rglob("*") if not only else (p for o in only for p in folder.glob(o)):
+                try:
+                    s = path.lstat()
+                except OSError:
+                    continue
+                if not stat.S_ISDIR(s.st_mode):
+                    found[0] += 1
+                    found[1] += s.st_size
+        return found
+
+    temporary = [form + end for form in TEMPORARY for end in ("", "/**/*")]
+    return " ".join(f"{name}={files_}/{size}" for name, (files_, size) in (
+        ("downloads", count(files.FOLDER)), ("browser", count(borrowed.FOLDER)),
+        ("temporary", count(Path("/tmp"), Path("/dev/shm"), only=temporary)), ("cache", count(borrowed.CACHE)),
+        ("own", count(OWN_DATA, Path.home() / ".cache/chromium"))))
 
 
 def handle(conn, peer, key, browser, slots):
@@ -356,10 +657,23 @@ def handle(conn, peer, key, browser, slots):
                 conn.sendall(b"NO The key or the message was not accepted.\n")
                 return
             conn.settimeout(10)
+            beating = parse_name(body, "Heartbeat")
+            if beating:
+                ping = parse_seconds(body, "Ping", PINGS, 1)
+                wait = parse_seconds(body, "Wait", WAITS, DEAD_SECONDS)
+                browser.beat(conn, beating, ping, max(wait, 3 * ping))
+                return
             closing = parse_name(body, "Close")
             if closing:
+                link = browser.link
                 browser.close(closing)
-                conn.sendall(b"OK closed\n")
+                if re.search(rb"^Check: yes$", body, re.M):
+                    deadline = time.monotonic() + COMMAND_SECONDS
+                    while link and browser.link is link and time.monotonic() < deadline:
+                        time.sleep(0.1)  # It cleans up at its end.
+                    conn.sendall(b"OK closed %s\n" % leftovers().encode())
+                else:
+                    conn.sendall(b"OK closed\n")
                 log(f"closed for {peer}")
                 return
             updating = parse_name(body, "Update")
@@ -369,6 +683,10 @@ def handle(conn, peer, key, browser, slots):
                 return
             try:
                 size = browser.prepare(body, vnc_password(key, nonce))
+            except NoData:
+                log("the browser's data did not arrive")
+                conn.sendall(b"NO The browser data on this SGI could not be read.\n")
+                return
             except (OSError, subprocess.SubprocessError, RuntimeError) as e:
                 log(f"could not prepare the browser: {type(e).__name__}: {e}")
                 conn.sendall(b"NO The browser could not start. See the container's log.\n")
@@ -376,12 +694,45 @@ def handle(conn, peer, key, browser, slots):
                     log("the display is gone, stopping")
                     os._exit(1)  # Docker's restart setting can take it from here.
                 return
-            conn.sendall(b"OK %dx%d\n" % size)
+            about = f" {VERSION} {FEATURES}".encode() if re.search(rb"^About: yes$", body, re.M) else b""
+            conn.sendall(b"OK %dx%d%s\n" % (*size, about))
             log(f"opened for {peer} at {size[0]}x{size[1]}")
     except OSError:
         pass  # The other side went away or was too slow.
     finally:
         slots.release()
+
+
+def handle_files(conn, peer, key, browser, slots):
+    try:
+        with conn:
+            nonce = secrets.token_hex(16).encode()
+            conn.sendall(b"WHISPERER %d %s\n" % (PROTOCOL, nonce))
+            body = receive(conn, key, nonce, b"files")
+            launch = body and parse_name(body, "Launch")
+            if not launch:
+                log(f"refused files for {peer}")
+                conn.sendall(b"NO The key or the message was not accepted.\n")
+                return
+            conn.sendall(b"OK files\n")
+            log(f"files for {peer}")
+            browser.serve_files(conn, launch, wants_data(body), not re.search(rb"^KeepCache: no$", body, re.M),
+                                parse_name(body, "Replaces"))
+            log(f"no more files for {peer}")
+    except OSError:
+        pass
+    finally:
+        slots.release()
+
+
+def answer_all(server, handler, key, browser):
+    slots = threading.BoundedSemaphore(16)
+    while True:
+        conn, address = server.accept()
+        if slots.acquire(blocking=False):
+            threading.Thread(target=handler, args=(conn, address[0], key, browser, slots), daemon=True).start()
+        else:
+            conn.close()
 
 
 def main():
@@ -398,16 +749,16 @@ def main():
         store_password(password_file, secrets.token_urlsafe(6).encode())
         return
     os.dup2(os.open(os.devnull, os.O_RDONLY), 0)  # Don't pass the key on.
+    # What a container that was killed left behind.
+    borrowed.delete(borrowed.FOLDER)
+    if (borrowed.CACHE / "open").exists():
+        borrowed.delete(borrowed.CACHE)
     browser = Browser(password_file, args[1:])
-    slots = threading.BoundedSemaphore(8)
-    server = socket.create_server(ADDRESS)
+    server, files_server = socket.create_server(ADDRESS), socket.create_server(FILES_ADDRESS)
+    threading.Thread(target=answer_all, args=(files_server, handle_files, key, browser), daemon=True).start()
+    threading.Thread(target=browser.look_for_client, daemon=True).start()
     log("ready for the client")
-    while True:
-        conn, address = server.accept()
-        if slots.acquire(blocking=False):
-            threading.Thread(target=handle, args=(conn, address[0], key, browser, slots), daemon=True).start()
-        else:
-            conn.close()
+    answer_all(server, handle, key, browser)
 
 
 if __name__ == "__main__":
