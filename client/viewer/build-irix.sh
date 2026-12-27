@@ -26,16 +26,16 @@ fi
 if test ! -f lib/libjpeg4.a; then
  cp -r dep/jpeg-6b dep/jpeg4
  (cd dep/jpeg4; rm -f *.o; sed -e 's/^#define RGB_RED.*/#define RGB_RED 3/' -e 's/^#define RGB_GREEN.*/#define RGB_GREEN 2/' -e 's/^#define RGB_BLUE.*/#define RGB_BLUE 1/' -e '/^#define QUANT_2PASS_SUPPORTED/d' -e 's/^#define RGB_PIXELSIZE.*/#define RGB_PIXELSIZE 4/' jmorecfg.h > m && mv m jmorecfg.h; grep '^#define RGB_' jmorecfg.h
- for f in jcomapi jutils jerror jmemmgr jmemnobs jdapimin jdapistd jdtrans jdatasrc jdmaster jdinput jdmarker jdhuff jdphuff jdmainct jdcoefct jdpostct jddctmgr jidctfst jidctflt jidctint jidctred jdsample jdcolor jquant1 jdmerge; do cc $F -c $f.c; done
+ for f in jcomapi jutils jerror jmemmgr jmemnobs jdapimin jdapistd jdtrans jdatasrc jdmaster jdinput jdmarker jdhuff jdphuff jdmainct jdcoefct jdpostct jddctmgr jidctfst jidctflt jidctint jidctred jdsample jdcolor jquant1 jdmerge jdswar; do cc $F -c $f.c; done
  ar rc $T/lib/libjpeg4.a *.o)
 fi
 (cd tuned/libvncauth; cc $F2 -I. -I../include -c vncauth.c d3des.c
-  cd ../vncviewer; for f in argsresources caps colour cursor desktop dialogs fullscreen listen misc popup rfbproto selection shm sockets tunnel vncviewer; do cc $F2 -DMITSHM -I$T/inc -I../include -I. -I../libvncauth -c $f.c; done
+  cd ../vncviewer; for f in argsresources caps colour cursor desktop dialogs fullscreen listen misc popup rfbproto selection shm sockets tunnel vncviewer; do cc $F2 -DMITSHM -DFAST_JPEG -I$T/inc -I../include -I. -I../libvncauth -c $f.c; done
   cc $ABI -o $T/bttf-viewer *.o ../libvncauth/*.o $T/lib/libjpeg4.a $T/lib/libz.a ${XAW:--lXaw} -lXmu -lXt -lXext -lX11 -lm)
 # The same viewer as a part of bttf, without the Athena widgets that Motif can't share a program with.
 rm -rf part; cp -r tuned/vncviewer part
 (cd part; rm -f *.o
-  for f in argsresources caps colour cursor desktop embedded listen misc rfbproto selection shm sockets tunnel vncviewer; do cc $F2 -DMITSHM -DBTTF_CLIENT -Dmain=viewer_main -I$T/inc -I$T/tuned/include -I. -I$T/tuned/libvncauth -c $f.c; done
+  for f in argsresources caps colour cursor desktop embedded listen misc rfbproto selection shm sockets tunnel vncviewer; do cc $F2 -DMITSHM -DFAST_JPEG -DBTTF_CLIENT -Dmain=viewer_main -I$T/inc -I$T/tuned/include -I. -I$T/tuned/libvncauth -c $f.c; done
   rm -f $T/lib/libviewer.a; ar rc $T/lib/libviewer.a *.o ../tuned/libvncauth/*.o)
 if test -d selftest-data; then # the compiled code against known answers
  cc $ABI -O0 $W -Iinc -Ituned/libvncauth -Ituned/include -o selftest selftest.c lib/libjpeg4.a lib/libz.a tuned/libvncauth/*.o

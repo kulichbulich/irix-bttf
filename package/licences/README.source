@@ -7,6 +7,7 @@ client/viewer/tightvnc/
 
 client/viewer/jpeg-6b/
     libjpeg 6b, by the Independent JPEG Group. libjpeg.txt
+    client/viewer/jdswar.c has parts of it, changed.
 
 client/viewer/zlib-1.2.13/
     zlib 1.2.13. zlib.txt

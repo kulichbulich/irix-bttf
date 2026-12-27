@@ -6,7 +6,8 @@
 | `jpeg-6b/` | libjpeg 6b, by the Independent JPEG Group. Licence: `README` | https://www.ijg.org/files/jpegsrc.v6b.tar.gz | `75c3ec241e9996504fe02a9ed4d12f16b74ade713972f3db9e65ce95cd27e35d` | nothing |
 | `zlib-1.2.13/` | zlib 1.2.13. Licence: `LICENSE` | https://github.com/madler/zlib/releases/download/v1.2.13/zlib-1.2.13.tar.gz | `b3a24de97a8fdbc835b9833169501030b8977031bcb54b3b3ac13740f846ab30` | all its folders |
 
-`jpeg-6b/` and `zlib-1.2.13/` are unchanged. The build changes a few settings in a copy of libjpeg.
+`jpeg-6b/` and `zlib-1.2.13/` are unchanged. The build changes a few settings in a copy of libjpeg, and adds
+our `jdswar.c` to it.
 
 `tightvnc/` holds our changes. Every file that we changed says so in its first line. `vncviewer/embedded.c` and
 `vncviewer/bench.h` are ours. To see all changes, unpack the original and compare:
