@@ -41,5 +41,12 @@
  "PrivacySandboxAdTopicsEnabled": false,
  "PrivacySandboxSiteEnabledAdsEnabled": false,
  "PrivacySandboxAdMeasurementEnabled": false,
- "BackgroundModeEnabled": false
+ "BackgroundModeEnabled": false,
+ "InsecureContentAllowedForUrls": ["http://*"],
+
+ "AllowFileSelectionDialogs": false,
+ "PromptForDownloadLocation": false,
+ "URLBlocklist": ["file://*"],
+ "PrintingEnabled": false,
+ "ExtensionDeveloperModeSettings": 1
 }

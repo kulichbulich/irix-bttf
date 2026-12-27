@@ -74,8 +74,8 @@ key by itself. [Somebody else on your network could be first](docs/client.md#pai
     cd bttf-client-VERSION/n32-mips3
     ./bttf
 
-The first time, it opens the settings. Type the address there, click Apply and close the window. After those 10 minutes, type the
-key too:
+The first time, it asks which server to connect to. Type the address there and click Connect. It gets the key by itself. After those
+10 minutes it asks for the key too. Everything else is in Options > Browser Settings:
 
 ![The Browser Settings window](docs/browser-settings.png)
 
@@ -98,7 +98,7 @@ The second line shows the key, if you need it. The address is the PC's own on yo
 
 ## What has been tested
 
-BTTF is an early test version. So far it has run on two SGIs, both with IRIX 6.5.30:
+So far BTTF has run on two SGIs, both with IRIX 6.5.30:
 
 | SGI | Scrolling a page of text | 854x480 video |
 |---|---|---|
@@ -112,7 +112,8 @@ only ever run on 6.5. [How this was measured](tests/speed/viewer/README.md).
 
 - There is no sound, and no WebGL, so many games and 3D maps don't work.
 - Downloads stay on the server, in `/tmp/bttf-downloads`. To choose another folder, start the server the first time
-  with `DOWNLOADS=/full/path sh bttf-server.sh start`.
+  with `DOWNLOADS=/full/path sh bttf-server.sh start`. An experimental setting [sends them to the SGI](docs/client.md#files-on-the-sgi).
+- Websites can't upload files, and nothing can be printed. To save something, right-click it: see [Saving files](docs/client.md#saving-files).
 - A page with many huge pictures can fill the server's memory, and is then stopped. The status bar shows how full it is.
 - There is one window. Pop-ups and new windows open as tabs.
 - Signing in to Chromium and its password manager are turned off.

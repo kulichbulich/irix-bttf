@@ -26,6 +26,8 @@ services:
       # Nobody has audited the encryption: for a home network that you trust, never the internet.
       # To use one network only, put this machine's address there in front: 192.168.1.20:5902:5902
       - 5902:5902
+      # The next one is for files, such as downloads. It always has to be the number after the first.
+      - 5903:5903
     volumes:
       - key:/var/lib/bttf-server
       # Downloads. /tmp is often emptied at a restart. For another folder, start it with

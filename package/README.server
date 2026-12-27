@@ -115,6 +115,9 @@ Files that you download in the browser go to /tmp/bttf-downloads on this
 machine. Many systems empty /tmp when they restart, so move what you want to
 keep. Anyone with an account on this machine can read them there.
 
+An experimental setting on the SGI sends them there instead. Then nothing of
+them stays on this machine. It uses the second port, 5903.
+
 To use another folder, name it when you start the server the first time. The
 browser must be allowed to write there, as user 1000:
 
@@ -147,7 +150,7 @@ IF SOMETHING GOES WRONG
 -----------------------
 
 Docker says "port is already allocated"
-    Another program uses port 5902, often a VNC server. Stop it.
+    Another program uses port 5902 or 5903, often a VNC server. Stop it.
 
 Chromium stops at once, and "docker logs bttf-server" mentions a
 sandbox or namespaces

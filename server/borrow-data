@@ -1,0 +1,417 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 littlejackal
+"""Borrow the browser's data from the SGI while the browser is open: cookies, logins, bookmarks, history, open tabs
+and what websites store. send-files uses it, on the same connection. Nothing of it stays here.
+
+load() reads the SGI's folder /browser into FOLDER, which is memory, before the browser starts. After that, step()
+sends what has changed every few seconds, first as NAME.new, which then replaces NAME. finish() sends the rest once
+the browser has closed. The SGI then keeps a second copy, /good, for a file that turns out to be damaged.
+
+Only the files that the browser's class lists go to the SGI. Everything else, caches above all, is lost with FOLDER.
+Two files there are ours: "open" while a browser uses the data, so that the next start brings the tabs back
+if it didn't end well, and "id", a random name for this user.
+
+File names can name websites, so don't log them.
+"""
+import hashlib
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import stat
+import struct
+import tempfile
+import time
+from pathlib import Path
+
+FOLDER = Path("/dev/shm/bttf-browser")
+CACHE = Path.home() / ".cache/bttf-browser"
+STEP_SECONDS = 5
+PIECE = 32768
+MOST_WAITING = 16
+MOST_FILES, MOST_BYTES = 20000, 300 << 20  # Of what the SGI may send.
+SITES_BYTES = 30 << 20  # Of what websites store. The largest are left out.
+OPEN, CLOSE, READ, WRITE, OPENDIR, READDIR, REMOVE, MKDIR, EXTENDED = 3, 4, 5, 6, 11, 12, 13, 14, 200
+NAME, DATA = 104, 103
+NOT_KEPT = 4  # A state in client/files.h, next to those of downloads.
+WANT_READ, WANT_WRITE, WANT_NEW, WANT_EMPTY = 1, 2, 8, 16
+
+
+class Chromium:
+    """Which files matter, and the order that is safe to write them in. Another browser needs its own class."""
+    FILES = re.compile(r"""Local\ State | Default/( Preferences | Secure\ Preferences | Bookmarks | History | Web\ Data
+        | (Network/)?(Cookies | TransportSecurity) | Favicons
+        | ( Local\ Storage/leveldb | Local\ Extension\ Settings/[^/]+ | Extension\ State | IndexedDB/[^/]+\.leveldb
+            | IndexedDB/[^/]+\.blob(/[^/]+)+ | Sessions(_Encrypted)? | Extensions(/[^/]+)+ ) /[^/]+ )""", re.X)
+    NEVER = re.compile(r".*/(LOCK|LOG|LOG\.old)|.*\.(new|tmp|TMP)|.*-(journal|wal|shm)|.*/\.org\.chromium\..*")
+    TABS = ("Default/Sessions", "Default/Sessions_Encrypted")
+    SITE = re.compile(r"Default/IndexedDB/([^/]+)\.(?:leveldb|blob)/")
+
+    @classmethod
+    def wants(cls, name):
+        return bool(cls.FILES.fullmatch(name)) and not cls.NEVER.fullmatch(name)
+
+    @classmethod
+    def site(cls, name):
+        """The website that a file belongs to, for the limit."""
+        m = cls.SITE.match(name)
+        return m and m[1]
+
+    @staticmethod
+    def order(name):
+        """LevelDB's CURRENT names a MANIFEST, and that one names the others. So write them the other way round."""
+        last = name.rpartition("/")[2]
+        return 3 if last == "CURRENT" else 2 if last.startswith("MANIFEST") else 1 if last.endswith(".log") else 0
+
+
+class TooMuch(Exception):
+    """The SGI has more than a browser's data can be."""
+
+
+def text(s):
+    s = os.fsencode(s) if isinstance(s, str) else s
+    return struct.pack(">I", len(s)) + s
+
+
+def fits(name):
+    """No way out of the folder, and nothing odd in the name."""
+    return all(p not in ("", ".", "..") and len(p) <= 255 and p.isprintable() for p in name.split("/"))
+
+
+def signature(path):
+    try:
+        s = os.stat(path, follow_symlinks=False)
+        return (s.st_ino, s.st_mtime_ns, s.st_size) if stat.S_ISREG(s.st_mode) else None
+    except OSError:
+        return None
+
+
+def is_database(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(16) == b"SQLite format 3\0"
+    except OSError:
+        return False
+
+
+def sound(path):
+    """Whether a database is whole."""
+    try:
+        db = sqlite3.connect(path, timeout=1)
+        try:
+            return db.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return False
+
+
+def delete(folder):
+    """Remove a folder and all in it. The browser may still be ending, so try more than once."""
+    for _ in range(20):
+        shutil.rmtree(folder, ignore_errors=True)
+        if not os.path.lexists(folder):
+            return
+        time.sleep(0.1)
+    print("borrow-data: could not delete everything of the browser", flush=True)
+
+
+def read_tabs(folder, browser=Chromium):
+    """The files that hold the open tabs of a browser that has closed, to open them again with other data."""
+    found = {}
+    for name in browser.TABS:
+        for path in sorted((Path(folder) / name).glob("*")):
+            if path.is_file() and sum(map(len, found.values())) < 20 << 20:
+                found[f"{name}/{path.name}"] = path.read_bytes()
+    return found
+
+
+def write_tabs(folder, tabs, browser=Chromium):
+    for name in browser.TABS:
+        shutil.rmtree(Path(folder) / name, ignore_errors=True)
+    for name, data in tabs.items():
+        path = Path(folder) / name
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.write_bytes(data)
+
+
+def fresh(folder):
+    delete(folder)
+    os.makedirs(folder, 0o700)
+
+
+class Data:
+    def __init__(self, sftp, failed, folder=FOLDER, browser=Chromium, clock=time.monotonic):
+        self.sftp, self.failed, self.folder, self.browser, self.clock = sftp, failed, Path(folder), browser, clock
+        self.sent = {}          # name: (signature of what was looked at, checksum of what the SGI has)
+        self.folders = set()    # that the SGI has
+        self.next = 0
+        self.interrupted = False
+        self.user = None
+        self.told = False
+
+    # ---- the SGI's folder ----
+
+    def names(self, folder):
+        """Everything in one of its folders, as (name, is it a folder, size)."""
+        handle = self.sftp.now(OPENDIR, text(folder))[1]
+        found = []
+        try:
+            while True:
+                try:
+                    kind, body = self.sftp.now(READDIR, handle)
+                except self.failed:
+                    return found  # That is how it says "no more".
+                if kind != NAME:
+                    return found
+                count, at = struct.unpack(">I", body[:4])[0], 4
+                for _ in range(count):
+                    size = struct.unpack(">I", body[at:at + 4])[0]
+                    name = os.fsdecode(body[at + 4:at + 4 + size])
+                    at += 4 + size
+                    at += 4 + struct.unpack(">I", body[at:at + 4])[0]
+                    flags = struct.unpack(">I", body[at:at + 4])[0]
+                    at += 4
+                    length = mode = 0
+                    if flags & 1:
+                        length = struct.unpack(">Q", body[at:at + 8])[0]
+                        at += 8
+                    if flags & 2:
+                        at += 8
+                    if flags & 4:
+                        mode = struct.unpack(">I", body[at:at + 4])[0]
+                        at += 4
+                    if flags & 8:
+                        at += 8
+                    found.append((name, stat.S_ISDIR(mode), length))
+        finally:
+            self.sftp.now(CLOSE, handle)
+
+    def read(self, name, size, then):
+        """Read a file, a few pieces at a time. then() gets the whole, or None if it can't be read."""
+        try:
+            handle = self.sftp.now(OPEN, text(name) + struct.pack(">II", WANT_READ, 0))[1]
+        except self.failed:
+            return then(None)
+        pieces, problems = {}, []
+
+        def piece(problem, kind, body, at):
+            if problem is not None or kind != DATA:
+                problems.append(at)
+            else:
+                pieces[at] = body[4:4 + struct.unpack(">I", body[:4])[0]]
+
+        for at in range(0, size, PIECE):
+            self.room()
+            self.sftp.ask(READ, handle + struct.pack(">QI", at, min(PIECE, size - at)),
+                          lambda *a, at=at: piece(*a, at))
+
+        def done(*_):
+            data = b"".join(pieces[at] for at in sorted(pieces))
+            then(None if problems or len(data) != size else data)
+        self.sftp.ask(CLOSE, handle, done)
+
+    def room(self):
+        while len(self.sftp.waiting) >= MOST_WAITING:
+            self.sftp.answers(1)
+
+    def settle(self):
+        while self.sftp.waiting:
+            self.sftp.answers(1)
+
+    def write(self, name, data):
+        """Write a file as NAME.new, then give it its name. The old one stays until then."""
+        parent = name.rpartition("/")[0]
+        parts = parent.split("/") if parent else []
+        for n in range(1, len(parts) + 1):
+            folder = "/".join(parts[:n])
+            if folder not in self.folders:
+                try:
+                    self.sftp.now(MKDIR, text("/browser/" + folder) + struct.pack(">I", 0))
+                except self.failed:
+                    pass  # It is there already, or opening the file says what is wrong.
+                self.folders.add(folder)
+        new = "/browser/" + name + ".new"
+        handle = self.sftp.now(OPEN, text(new) + struct.pack(">II", WANT_WRITE | WANT_NEW | WANT_EMPTY, 0))[1]
+        problems = []
+        for at in range(0, len(data), PIECE):
+            self.room()
+            self.sftp.ask(WRITE, handle + struct.pack(">Q", at) + text(data[at:at + PIECE]),
+                          lambda problem, *_: problem is None or problems.append(problem))
+        self.sftp.now(CLOSE, handle)
+        if problems:
+            self.remove(name + ".new")
+            raise self.failed(problems[0])
+        self.sftp.now(EXTENDED, text("posix-rename@openssh.com") + text(new) + text("/browser/" + name))
+
+    def remove(self, name):
+        try:
+            self.sftp.now(REMOVE, text("/browser/" + name))
+        except self.failed:
+            pass
+
+    # ---- before the browser starts ----
+
+    def load(self):
+        fresh(self.folder)
+        found, waiting, total = {}, [""], 0
+        while waiting:
+            folder = waiting.pop()
+            for name, is_folder, size in self.names("/browser" + folder):
+                name = f"{folder}/{name}"[1:]
+                if not fits(name) or len(found) + len(waiting) > MOST_FILES:
+                    continue
+                if is_folder:
+                    self.folders.add(name)
+                    if name.count("/") < 12:
+                        waiting.append("/" + name)
+                elif name in ("open", "id") or self.browser.wants(name):
+                    found[name] = size
+                    total += size
+                elif name.endswith(".new"):
+                    self.remove(name)  # Never finished.
+        if total > MOST_BYTES:
+            raise TooMuch
+        self.interrupted = "open" in found
+        found.pop("open", None)
+        size = found.pop("id", 0)
+        if 0 < size <= 64:
+            self.read("/browser/id", size, lambda data: setattr(self, "user", data))
+            self.settle()
+        if not re.fullmatch(rb"[0-9a-f]{32}", self.user or b""):
+            self.user = secrets.token_hex(16).encode()
+            self.write("id", self.user)
+        for name, size in found.items():
+            self.read("/browser/" + name, size, lambda data, name=name: self.keep(name, data))
+        self.settle()
+        for name in found:
+            path = self.folder / name
+            if name not in self.sent:
+                raise self.failed("could not read a file")  # Not damaged, so don't replace or delete it.
+            if is_database(path) and not sound(path):
+                self.repair(name)
+        self.next = self.clock() + STEP_SECONDS
+
+    def begin(self):
+        """A browser uses it now."""
+        self.write("open", b"")
+
+    def keep(self, name, data):
+        if data is None:
+            return
+        path = self.folder / name
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.write_bytes(data)
+        self.sent[name] = self.look(name), hashlib.sha256(data).digest()
+
+    def repair(self, name):
+        """Use the copy from the last time that the browser closed."""
+        print("borrow-data: a file of the browser's data is damaged, using its older copy", flush=True)
+        path = self.folder / name
+        path.unlink(missing_ok=True)
+        self.sent[name] = None, None
+        folder, _, last = ("/good/" + name).rpartition("/")
+        try:
+            size = {n: s for n, is_folder, s in self.names(folder) if not is_folder}.get(last)
+        except self.failed:
+            return
+        if size and size <= MOST_BYTES:
+            self.read("/good/" + name, size, lambda data: self.keep(name, data))
+            self.settle()
+        if is_database(path) and not sound(path):
+            path.unlink()
+        self.sent[name] = None, None  # So that it is sent.
+
+    # ---- while it runs, and after ----
+
+    def here(self):
+        """The files that matter, without the websites that store too much."""
+        found, sites = [], {}
+        for folder, _, names in os.walk(self.folder):
+            for name in names:
+                path = os.path.join(folder, name)
+                short = os.path.relpath(path, self.folder)
+                s = signature(path)
+                if s and fits(short) and self.browser.wants(short):
+                    found.append(short)
+                    site = self.browser.site(short)
+                    if site:
+                        sites[site] = sites.get(site, 0) + s[2]
+        left, out = SITES_BYTES, set()
+        for size, site in sorted((size, site) for site, size in sites.items()):
+            left -= size
+            if left < 0:
+                out.add(site)
+        return sorted((n for n in found if self.browser.site(n) not in out), key=lambda n: (self.browser.order(n), n))
+
+    def look(self, name):
+        """What a file, and the files that a database keeps next to it, look like now."""
+        path = str(self.folder / name)
+        return tuple(signature(path + end) for end in ("", "-journal", "-wal"))
+
+    def contents(self, name):
+        """A file as it was at one moment, or None if the browser is writing to it."""
+        path = str(self.folder / name)
+        before = self.look(name)
+        try:
+            if not is_database(path):
+                with open(path, "rb") as f:
+                    data = f.read()
+                return data if self.look(name) == before else None
+            with tempfile.TemporaryDirectory(dir=self.folder.parent, prefix="bttf-copy-") as t:
+                copy = t + "/db"
+                for end in ("", "-journal", "-wal"):
+                    if os.path.exists(path + end):
+                        shutil.copyfile(path + end, copy + end)
+                if self.look(name) != before:
+                    return None
+                # SQLite finishes or undoes here what the browser had begun.
+                db = sqlite3.connect(copy, timeout=1)
+                try:
+                    db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                    good = db.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+                finally:
+                    db.close()
+                with open(copy, "rb") as f:
+                    return f.read() if good else None
+        except (OSError, sqlite3.Error):
+            return None
+
+    def changes(self):
+        names = self.here()
+        for name in names:
+            looks = self.look(name)
+            old = self.sent.get(name)
+            if old and old[0] == looks:
+                continue
+            data = self.contents(name)
+            if data is None:
+                continue  # Next time.
+            sum_ = hashlib.sha256(data).digest()
+            if not old or old[1] != sum_:
+                self.write(name, data)
+            self.sent[name] = looks, sum_
+        for name in set(self.sent) - set(names):
+            self.remove(name)
+            del self.sent[name]
+
+    def tell_failure(self):
+        """Let the window say it, once."""
+        if not self.told:
+            self.told = True
+            self.sftp.ask(EXTENDED, text("progress@bttf") + text("") + struct.pack(">III", 0, 0, NOT_KEPT), lambda *_: None)
+
+    def step(self):
+        if self.clock() >= self.next:
+            try:
+                self.changes()
+            finally:
+                self.next = self.clock() + STEP_SECONDS
+
+    def finish(self, by_user):
+        """The browser has closed. Send the rest, and let the SGI keep a second copy."""
+        self.changes()
+        if by_user:
+            self.remove("open")
+        self.sftp.now(EXTENDED, text("clean@bttf"))

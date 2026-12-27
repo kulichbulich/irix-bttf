@@ -75,7 +75,10 @@ refused = "Promise.race([(%s).then(() => 'allowed', e => e.name), new Promise(do
 check("camera and microphone too", [page(f"navigator.permissions.query({{name: '{k}'}}).then(p => p.state)")
                                     for k in ("camera", "microphone")], ["denied"] * 2)
 check("screen sharing too", page(refused % "navigator.mediaDevices.getDisplayMedia()"), "NotAllowedError")
-check("printing stays", len(ask("Page.printToPDF", ask("Target.attachToTarget", targetId=ask("Target.createTarget", url="http://127.0.0.1:8000/")["targetId"], flatten=True)["sessionId"])["data"]) > 1000, True)
+for address in ("file:///etc/passwd", "view-source:file:///etc/passwd", "file:///home/browser/"):
+    check(f"{address} is blocked", "ERR_BLOCKED_BY_ADMINISTRATOR" in str(ask("Page.navigate", ask("Target.attachToTarget",
+        targetId=ask("Target.createTarget", url="about:blank")["targetId"], flatten=True)["sessionId"], url=address).get("errorText")), True)
+check("nothing prints", page("window.print(); 'went on'"), "went on")
 sys.stdout.flush()
 os._exit(failed)
 P

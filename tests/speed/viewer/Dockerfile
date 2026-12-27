@@ -9,5 +9,7 @@ COPY --from=fps /usr/local/bin/fps /usr/local/bin/
 COPY tests/speed/viewer/start-net.sh /start.sh
 COPY tests/speed/viewer/video.html tests/speed/display/anim.html /tmp/
 RUN chmod 755 /start.sh && chmod 644 /tmp/*.html
+# The tests' pages are files, which users may not open.
+RUN sed -i '/"URLBlocklist"/d' /etc/chromium/policies/managed/bttf.json && ! grep -q 'file:' /etc/chromium/policies/managed/bttf.json
 USER browser
 ENTRYPOINT ["/start.sh"]

@@ -67,7 +67,7 @@ int main(int c, char **v)
 }
 C
 sgi w/bttf -setup $n-browser < "$t/key" >/dev/null
-sgi sh -c 'echo "Warned: yes" >> .bttf-client'
+sgi sh -c 'echo "Warned: yes" >> .bttf/bttf-client.conf'
 docker exec -d -e DISPLAY=:0 $n-sgi sh -c 'w/bttf -geometry +0+0 > log 2>&1'
 for _ in $(seq 40); do [ "$(title)" != ready ] || break; sleep 1; done; sleep 2
 # Where the page begins on the screen. The browser's own bars are above it.

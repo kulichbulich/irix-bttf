@@ -47,7 +47,7 @@ start() { docker exec -d -e DISPLAY=:0 $n-sgi sh -c "w/bttf ${2:-} > $1.log 2>&1
 sgi /repo/tests/client/build.sh
 check "it doesn't use the Athena widgets" "$(sgi sh -c 'ldd w/bttf | grep -c Xaw' || true)" 0
 sgi w/bttf -setup $n-browser < "$t/key" >/dev/null
-sgi sh -c 'printf "Warned: yes\nMaxSize: none\nOther: kept\n" >> .bttf-client'
+sgi sh -c 'printf "Warned: yes\nMaxSize: none\nOther: kept\n" >> .bttf/bttf-client.conf'
 
 start first "-label 'testing the label'"
 check "the page's title is the window's" "$(title)" "First page - BTTF"
@@ -156,7 +156,7 @@ limits() {
 	echo "$(($1 - $3 + $5))x$(($2 - $4 + $6))"
 }
 check "the settings can lift the limit" "$(limits)" 8192x8192
-maximum() { sgi sed -i "s/^MaxSize.*/MaxSize: $1/" .bttf-client; sleep 5; }
+maximum() { sgi sed -i "s/^MaxSize.*/MaxSize: $1/" .bttf/bttf-client.conf; sleep 5; }
 maximum 900x600; shot limited
 check "a smaller maximum shrinks the open window" "$(sizes) $(limits)" "$(want 900 600) 900x600"
 maximum none
@@ -170,7 +170,7 @@ press s; sleep 1
 after=$(height); shot no-bar
 check "View > Status Bar hides it, and the window shrinks" "$([ "$after" -lt "$before" ] && echo yes)" yes
 check "the picture keeps its size" "$(window bttf-viewer | sed 's/.* //')" "$picture"
-check "the choice is saved" "$(sgi grep -c '^StatusBar: no$' .bttf-client || true)" 1
+check "the choice is saved" "$(sgi grep -c '^StatusBar: no$' .bttf/bttf-client.conf || true)" 1
 alt e; press a; sleep 1
 check "a menu entry reaches the page as a shortcut" "$(title)" "a1 - BTTF"
 for e in "e u z1" "e t x1" "e c c1" "e p v1" "v i =1" "v o -1" "v n 01"; do
@@ -211,18 +211,19 @@ check "a stopped program is counted" "$(figures | sed 's/.* //; s/^[1-9][0-9]*$/
 check "and the window says so" "$(dialogs "Out of Memory")" 1
 press Return; sleep 1
 sgi xdotool mousemove 400 500; alt o; press m; sleep 0.5
-check "the warning can be turned off" "$(sgi grep MemoryWarning .bttf-client)" "MemoryWarning: no"
+check "the warning can be turned off" "$(sgi grep MemoryWarning .bttf/bttf-client.conf)" "MemoryWarning: no"
 fill 90 2
 check "and stays away then" "$(dialogs Memory)" 0
 sgi xdotool mousemove 400 500; alt o; press m; sleep 0.5; alt v; press s; sleep 1
 press ctrl+q; sleep 2
 check "Ctrl+Q closes the window" "$(window bttf || true)" ""
 check "and the launcher ends well" "$(sgi tail -1 first.log)" "exit 0"
+check "the client knows what the server can do" "$(sgi sed -n 's/^Server: [^ ]* 5902 [^ ]* //p' .bttf/bttf-client.conf)" "files=1 heartbeat=1"
 check "nothing is left running" "$(sgi sh -c 'pgrep -c "bttf"' || true)" 0
 
-check "the last size is saved" "$(sgi sed -n "s/^LastSize: //p" .bttf-client)" "${pw}x$ph"
-sgi sed -i "/MaxSize/d; s/^LastSize.*/LastSize: 700x600/" .bttf-client
-sgi sh -c 'echo "Size: last" >> .bttf-client'
+check "the last size is saved" "$(sgi sed -n "s/^LastSize: //p" .bttf/bttf-client.conf)" "${pw}x$ph"
+sgi sed -i "/MaxSize/d; s/^LastSize.*/LastSize: 700x600/" .bttf/bttf-client.conf
+sgi sh -c 'echo "Size: last" >> .bttf/bttf-client.conf'
 start hanging "-geometry +30+40"
 check "it can open with the last size" "$(window bttf-viewer | sed "s/.* //")" 700x600
 case $screen in 1024x768x*) most=1024x768;; *) most=1280x960;; esac    # never larger than the screen
@@ -236,23 +237,23 @@ lock_shows() { sgi sh -c 'id=$(xdotool search --class BttfClient | tail -1); eva
 	xwininfo -tree -id $id | sed -n "s/.* \(11\|22\)x[0-9]*+[-0-9]*+[-0-9]*  *+\([-0-9]*\)+\([-0-9]*\)$/\1 \2 \3/p" |
 	awk -v x=$X -v w=$WIDTH -v y=$Y -v h=$HEIGHT "\$3 > y + h - 30 && \$2 > x + 85 && \$2 + \$1 <= x + w {n++} END {print n + 0}"'; }
 narrow() { sgi sh -c 'xdotool windowsize $(xdotool search --class BttfClient | tail -1) '"$1"' 500'; sleep 2; shot "narrow-$1"; }
-sgi sed -i "s/^Host: .*/Host: $long/; s/^StatusBar/Was&/" .bttf-client
+sgi sed -i "s/^Host: .*/Host: $long/; s/^StatusBar/Was&/" .bttf/bttf-client.conf
 start long
 check "the padlock shows beside a long name" "$(lock_shows)" 1
 for w in 700 500 320; do narrow $w; check "and in a window $w wide" "$(lock_shows)" 1; done
 narrow 700; check "and in a wider one again" "$(lock_shows)" 1
 press ctrl+q; sleep 3
-sgi sed -i "s/^Host: .*/Host: $n-browser/; s/^WasStatusBar/StatusBar/" .bttf-client
+sgi sed -i "s/^Host: .*/Host: $n-browser/; s/^WasStatusBar/StatusBar/" .bttf/bttf-client.conf
 start hanging "-geometry +30+40"
 sgi pkill -STOP -f "^bttf-viewer"; press ctrl+q; sleep 4
 check "a viewer that hangs ends with the window" "$(sgi pgrep -c bttf || true)" 0
 
-sgi sed -i "/Size/d" .bttf-client
+sgi sed -i "/Size/d" .bttf/bttf-client.conf
 start second
 check "it opens without the status bar" "$(height)" "$after"
 alt v; press s; sleep 1
 check "the bar comes back" "$(height)" "$before"
-check "other lines of the settings are kept" "$(sgi sh -c 'grep -c "^StatusBar" .bttf-client; grep Other .bttf-client; stat -c %a .bttf-client' | tr '\n' ' ')" "0 Other: kept 600 "
+check "other lines of the settings are kept" "$(sgi sh -c 'grep -c "^StatusBar" .bttf/bttf-client.conf; grep Other .bttf/bttf-client.conf; stat -c %a .bttf/bttf-client.conf' | tr '\n' ' ')" "0 Other: kept 600 "
 
 echo "--- encryption"
 sealed() { sgi sh -c 'xprop -id $(xwininfo -root -tree | grep "\"bttf-viewer\"" | grep -v " 1x1+" | awk "{print \$1}") _BTTF_ENCRYPTION' | sed 's/.*= //'; }
@@ -260,18 +261,18 @@ sealed() { sgi sh -c 'xprop -id $(xwininfo -root -tree | grep "\"bttf-viewer\"" 
 bar_red() { sgi sh -c 'import -silent -window $(xdotool search --class BttfClient | tail -1) -gravity south -crop x26+0+0 -depth 8 -format %c histogram:info:- | grep -c -i "#FF0000"' || true; }
 check "it is on from the start" "$(sealed), red $(bar_red)" '"1", red 0'
 check "the padlock is there" "$(shot locked; echo ok)" ok
-sgi sh -c 'echo "Encryption: none" >> .bttf-client'; sleep 3
+sgi sh -c 'echo "Encryption: none" >> .bttf/bttf-client.conf'; sleep 3
 [ "${screen##*x}" != 24 ] || check "the settings turn it off in the open window" "$(sealed), red $(bar_red)" '"0", red 1'
 shot unlocked
 over 310 410; press c; sleep 1
 check "the browser goes on" "$(title)" "c0 - BTTF"
 [ "${screen##*x}" != 24 ] || check "with an exact picture" "$(differ | sed 's/ .*//')" 0
-sgi sed -i "/^Encryption/d" .bttf-client; sleep 3; press d; sleep 1
+sgi sed -i "/^Encryption/d" .bttf/bttf-client.conf; sleep 3; press d; sleep 1
 check "and on again" "$(sealed), red $(bar_red), $(title)" '"1", red 0, d0 - BTTF'
 [ "${screen##*x}" != 24 ] || check "still with an exact picture" "$(differ | sed 's/ .*//')" 0
 # The switch is at the far left of the status bar.
 switch() { sgi sh -c 'eval $(xdotool getwindowgeometry --shell $(xdotool search --class BttfClient | tail -1)); xdotool mousemove $((X + 15)) $((Y + HEIGHT - 13)) click 1'; sleep "${1:-2}"; }
-saved() { sgi sed -n 's/^Encryption: //p' .bttf-client; }
+saved() { sgi sed -n 's/^Encryption: //p' .bttf/bttf-client.conf; }
 green() { sgi sh -c 'import -silent -window $(xdotool search --class BttfClient | tail -1) -gravity southwest -crop 60x26+0+0 -depth 8 -format %c histogram:info:- | grep -c -i "#00B000"' || true; }
 # The padlock beside it, right of the slider's red
 lock_red() { sgi sh -c 'import -silent -window $(xdotool search --class BttfClient | tail -1) -gravity southwest -crop 25x26+30+0 -depth 8 -format %c histogram:info:- | grep -c -i "#FF0000"' || true; }
@@ -292,14 +293,15 @@ alt o; press s; sleep 2; shot settings
 check "Options opens the settings" "$(sgi pgrep -c -f bttf-settings || true)" 1
 sgi pkill -f bttf-settings || true
 docker stop -t 2 $n-browser >/dev/null; sleep 6; shot lost
-check "losing the server is shown, and the window stays" "$(errors) $(window bttf | wc -l | tr -d ' ')" "1 1"
+lost() { sgi sh -c 'xwininfo -root -tree | grep -c "BTTF : Session Interrupted"' || true; }
+check "losing the server is shown, and the window stays" "$(lost) $(window bttf | wc -l | tr -d ' ')" "1 1"
 sgi pkill bttf || true; sleep 1
 start third; sleep 2; shot error
 check "so is a server that isn't there" "$(errors)" 1
 # A server that greets with another number. The message must name the half to update.
 greets() { # NUMBER NAME
 	sgi pkill bttf || true; sleep 1
-	sgi sed -i "s/^Host:.*/Host: 127.0.0.1/" .bttf-client
+	sgi sed -i "s/^Host:.*/Host: 127.0.0.1/" .bttf/bttf-client.conf
 	docker exec -d $n-sgi perl -MIO::Socket::INET -e '
 		$s = IO::Socket::INET->new(Listen => 1, LocalPort => 5902, ReuseAddr => 1) or die;
 		$c = $s->accept; print $c "WHISPERER $ARGV[0] ", "0" x 32, "\n"; $c->flush; sleep 1' "$1"

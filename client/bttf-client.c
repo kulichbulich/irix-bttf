@@ -11,7 +11,7 @@
  * server, and starts the VNC viewer when the browser is ready. Both talk to
  * the server over the encrypted connection that server/secure/secure.c
  * describes. server/serve-client describes the messages inside it. The
- * settings are in ~/.bttf-client, which only its owner may read.
+ * settings are in ~/.bttf/bttf-client.conf, which only its owner may read.
  *
  * One program holds all the parts, and starts itself again for each of them.
  * So the picture can't hold up the menus, and a viewer that stops with an error
@@ -22,6 +22,7 @@
  *     -close LAUNCH                 closes the browser of that window
  *     -update LAUNCH                sends it the changed list of sites that are always encrypted
  *       -viewer ...                 draws in it (viewer/embedded.c)
+ *       and a copy of itself          that saves downloads, on a connection of its own (files.c)
  *     -settings                     the settings window (settings.c)
  *
  * Plain C89 and X11, so that any compiler and a stock IRIX 6.5 will do. It also
@@ -50,6 +51,8 @@
 #include <unistd.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include "config.h"
+#include "files.h"
 #include "secure.h"
 
 #ifndef SCHEMES
@@ -58,10 +61,15 @@
 #ifndef XCONFIRM
 #define XCONFIRM "/usr/bin/X11/xconfirm"        /* IRIX's own dialog box */
 #endif
-#define CONFIG ".bttf-client"
 #define DEFAULT_PORT 5902
 #define PROTOCOL 3              /* the same as in server/serve-client, which says when to raise it */
 #define CONNECT_SECONDS 10
+#define CLOSING_SECONDS 60      /* for the last changes of the browser's data, once the window has gone */
+#define SILENT_SECONDS 90       /* the server says something at least every 10 on the connection for files */
+#define SILENT_BEATS 5          /* seconds without a heartbeat until the window says so */
+#define LOOK_SECONDS 5          /* between two looks at a server that has no heartbeat */
+#define LOOK_WAIT 4             /* for its answer */
+#define GIVEN_UP_SECONDS 14     /* after a longer break, the server may have dropped the picture */
 #define READY_SECONDS 60        /* the first start of the browser takes a while */
 #define LINE 512
 #define BARS 64                 /* about the height of the window's two bars */
@@ -71,10 +79,12 @@
 /* The other parts, each with a main() of its own. */
 extern int window_main(int argc, char **argv);
 extern int settings_main(int argc, char **argv);
+extern int first_main(int argc, char **argv);
 extern int viewer_main(int argc, char **argv);
 #ifdef ALONE                    /* tests/client/logic.sh builds this file by itself */
 int window_main(int argc, char **argv) { fprintf(stderr, "window %s\n", argv[1]); return 0; }
 int settings_main(int argc, char **argv) { fprintf(stderr, "settings\n"); return 0; }
+int first_main(int argc, char **argv) { fprintf(stderr, "first\n"); return 0; }
 int viewer_main(int argc, char **argv) { return 0; }
 int (*ViewerConnected)(int sock), (*ViewerRead)(int sock, char *out, int n), (*ViewerWrite)(int sock, char *data, int n);
 int (*ViewerEncrypt)(int sock, int how);
@@ -90,10 +100,18 @@ static char host[256], key[256], size[32], last_size[32], max_size[32], viewer_o
 static int port = DEFAULT_PORT, send_colours = 1, may_restart = 1, name_bttf = 1, warned = 0;
 static int encryption = SECURE_CHACHA20;        /* of the picture. What this side sends always is encrypted. */
 static char enforced[BODY - 4096];              /* the lines with sites that are always encrypted */
+static char downloads[16];      /* "sgi": they come here. Else they stay on the server. */
+static char download_folder[PATHLEN];
+static char browser_data[16];   /* "sgi": it lives here, in ~/.bttf. Else in the server. */
+static int keep_cache = 1;
+static int ping_wanted = 0, wait_wanted = 0;    /* seconds, or 0 to leave them to the server */
 static Secure *secure;
 static char *into = NULL;       /* the window that the picture goes in */
 
 /* ---- messages ---- */
+
+static int pairing = 0;         /* the first window wants the key, and shows what we print: see settings.c */
+static int failed = 1;          /* our exit status then. NEEDS_KEY if the user has to type the key */
 
 /* Started from an icon there is no terminal, so ask IRIX to show a dialog. */
 static void fail(const char *text, const char *detail)
@@ -103,7 +121,7 @@ static void fail(const char *text, const char *detail)
     alarm(0);                   /* or it would end the dialog */
     fprintf(stderr, "bttf: %s%s%s\n", text, detail ? " " : "", detail ? detail : "");
     /* The window shows the line itself. */
-    if (!isatty(2) && !into && (pid = fork()) >= 0) {
+    if (!isatty(2) && !into && !pairing && (pid = fork()) >= 0) {
         if (!pid) {
             execl(XCONFIRM, "xconfirm", "-c", "-header", "BTTF", "-icon", "error",
                   "-B", "OK", "-t", text, detail ? "-t" : (char *)0, detail, (char *)0);
@@ -111,7 +129,7 @@ static void fail(const char *text, const char *detail)
         }
         waitpid(pid, (int *)0, 0);
     }
-    exit(1);
+    exit(failed);
 }
 
 /* ---- SHA-256 and HMAC (FIPS 180-4, RFC 2104) ---- */
@@ -349,6 +367,12 @@ static void read_config(void)
             if (v[0] && strlen(enforced) + strlen(v) + 12 < sizeof enforced)
                 sprintf(enforced + strlen(enforced), "Enforced: %s\n", v);
         }
+        else if (!strcmp(line, "Downloads")) copy(downloads, sizeof downloads, v);
+        else if (!strcmp(line, "BrowserData")) copy(browser_data, sizeof browser_data, v);
+        else if (!strcmp(line, "KeepCache")) keep_cache = strcmp(v, "no") != 0;
+        else if (!strcmp(line, "HeartbeatPing")) ping_wanted = atoi(v);
+        else if (!strcmp(line, "HeartbeatWait")) wait_wanted = atoi(v);
+        else if (!strcmp(line, "DownloadFolder")) copy(download_folder, sizeof download_folder, v);
         else if (!strcmp(line, "NameBTTF")) name_bttf = strcmp(v, "no") != 0;
     }
     fclose(f);
@@ -369,19 +393,21 @@ static void echo_again(int sig)
 /* Remove what a save that was cut short left behind, as it has the key in it. */
 static void remove_leftovers(void)
 {
-    static const char name[] = ".bttf-client.";
+    static const char name[] = "bttf-client.conf.";
     char path[PATHLEN + 300], *end;
     struct dirent *e;
     long pid;
-    DIR *d = opendir(home);
+    DIR *d;
 
+    sprintf(path, "%s/" FOLDER, home);
+    d = opendir(path);
     while (d && (e = readdir(d))) {
         if (strncmp(e->d_name, name, sizeof name - 1) || strlen(e->d_name) > 250)
             continue;
         pid = strtol(e->d_name + sizeof name - 1, &end, 10);
         if (pid <= 0 || *end || kill((pid_t)pid, 0) == 0 || errno != ESRCH)
             continue;           /* not ours, or that program is still running */
-        sprintf(path, "%s/%s", home, e->d_name);
+        sprintf(path, "%s/" FOLDER "/%s", home, e->d_name);
         unlink(path);
     }
     if (d)
@@ -408,6 +434,8 @@ static void save(const char *lines, int only_if_there)
     fd = open(fresh, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0 || !(out = fdopen(fd, "w")))
         fail("Cannot write", fresh);
+    if (!in)
+        fprintf(out, "Spec: %d\n", SPEC);
     fputs(lines, out);
     while (in && fgets(line, sizeof line, in)) {
         for (p = lines; p; p = (p = strchr(p, '\n')) && p[1] ? p + 1 : NULL)
@@ -516,6 +544,103 @@ static int accepts_risk(void)
             "Do not use it for banking, showing passwords or anything else sensitive.\n"
             "Continue? (yes or no) ");
     return fgets(answer, sizeof answer, stdin) && !strcmp(answer, "yes\n");
+}
+
+/* ---- settings from another version ---- */
+
+/* The number in the file's line "Spec", 1 without one, or 0 if it makes no sense. */
+static int read_spec(const char *path)
+{
+    char line[LINE], *v;
+    FILE *f = fopen(path, "r");
+    int spec = 1;
+
+    while (f && fgets(line, sizeof line, f))
+        if ((v = value_of(line)) && !strcmp(line, "Spec"))
+            spec = v[0] && strlen(v) < 6 && strspn(v, "0123456789") == strlen(v) ? atoi(v) : 0;
+    if (f)
+        fclose(f);
+    return spec;
+}
+
+/* Put the file aside, and make one with only the address and the key in it. */
+static void start_fresh(const char *path)
+{
+    char aside[PATHLEN + 64], fresh[PATHLEN + 64], line[LINE], copy_of[LINE], *v;
+    FILE *in = NULL, *out = NULL;
+    int fd, i = 1, ok;
+
+    do
+        sprintf(aside, "%s.old-%d", path, i++);
+    while (link(path, aside) < 0 && errno == EEXIST && i < 1000);
+    if (access(aside, F_OK) || !(in = fopen(aside, "r")))
+        fail("Cannot write", aside);
+    sprintf(fresh, "%s.%ld", path, (long)getpid());
+    unlink(fresh);
+    fd = open(fresh, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0 || !(out = fdopen(fd, "w")))
+        fail("Cannot write", fresh);
+    fprintf(out, "Spec: %d\n", SPEC);
+    while (fgets(line, sizeof line, in)) {
+        strcpy(copy_of, line);
+        if ((v = value_of(line)) && (!strcmp(line, "Host") || !strcmp(line, "Port") || !strcmp(line, "Key")))
+            fputs(copy_of, out);
+    }
+    fclose(in);
+    ok = !ferror(out) && !fflush(out) && !fsync(fd);
+    if (fclose(out) || !ok || rename(fresh, path) < 0) {
+        unlink(fresh);
+        fail("Cannot write", path);
+    }
+}
+
+/*
+ * The file may come from a newer BTTF, or from one so old that this one can't use it. Then the user decides, and
+ * nothing in it changes before that. What the user starts from here isn't asked again.
+ */
+static void check_spec(void)
+{
+    static char asked[40];
+    static const char newer[] = "Your settings are from a newer version of BTTF than this one.";
+    static const char older[] = "Your settings are from an older version of BTTF, and this one no longer understands all of them.";
+    char path[PATHLEN + 32], command[2000], answer[LINE], *before_us = getenv("BTTF_SPEC");
+    const char *what;
+    int spec, status;
+    FILE *f;
+
+    config_path(path);
+    spec = read_spec(path);
+    if ((spec >= OLDEST_SPEC && spec <= SPEC) || (before_us && atoi(before_us) == spec))
+        return;
+    what = spec > SPEC ? newer : older;
+    answer[0] = 0;
+    if (getenv("DISPLAY") && !access(XCONFIRM, X_OK)) {
+        sprintf(command, "%s -c -header BTTF -icon question -t '%s'"
+                " -t 'Continue uses what it understands, and leaves the rest as it is.'"
+                " -t 'Start Fresh keeps the address and the key, and puts the old file aside.'"
+                " -b Quit -b 'Start Fresh' -B Continue", XCONFIRM, what);
+        if (!(f = popen(command, "r")))
+            fail("Cannot ask what to do with settings from another version.", NULL);
+        if (!fgets(answer, sizeof answer, f))
+            answer[0] = 0;
+        status = pclose(f);
+        if (!answer[0] && WIFEXITED(status) && WEXITSTATUS(status) >= 127)
+            fail("Cannot ask what to do with settings from another version.", NULL);
+    } else if (isatty(0) && isatty(2)) {
+        fprintf(stderr, "%s\nContinue uses what it understands, and leaves the rest as it is.\n"
+                "Fresh keeps the address and the key, and puts the old file aside.\n"
+                "What now? (continue, fresh or quit) ", what);
+        if (!fgets(answer, sizeof answer, stdin))
+            answer[0] = 0;
+    } else
+        fail(what, "Start bttf from the desktop or a shell, to choose what to do.");
+    if (!strncmp(answer, "Start Fresh", 11) || !strcmp(answer, "fresh\n"))
+        start_fresh(path);
+    else if (!strncmp(answer, "Continue", 8) || !strcmp(answer, "continue\n")) {
+        sprintf(asked, "BTTF_SPEC=%d", spec);
+        putenv(asked);
+    } else
+        exit(0);
 }
 
 /* Without encryption, warn once for each user. The answer is kept with the settings. */
@@ -693,7 +818,9 @@ static void ring(int sig)
     alarm(1);
 }
 
-static int dial(void)
+static struct sockaddr_in server_at;    /* where the last call went */
+
+static int dial_port(int number)
 {
     struct sockaddr_in to;
     struct hostent *h;
@@ -701,19 +828,26 @@ static int dial(void)
 
     memset(&to, 0, sizeof to);
     to.sin_family = AF_INET;
-    to.sin_port = htons((unsigned short)port);
+    to.sin_port = htons((unsigned short)number);
     to.sin_addr.s_addr = inet_addr(host);
     if (to.sin_addr.s_addr == (unsigned int)-1) {
         if (!(h = gethostbyname(host)) || h->h_addrtype != AF_INET)
             fail("This SGI does not know the machine", host);
         memcpy(&to.sin_addr, h->h_addr_list[0], sizeof to.sin_addr);
     }
+    server_at = to;
     fd = socket(AF_INET, SOCK_STREAM, 0);
     alarm(CONNECT_SECONDS);
     if (fd < 0 || connect(fd, (struct sockaddr *)&to, sizeof to) < 0)
-        fail("The browser's machine did not answer:", host);
+        fail(pairing ? "No server answered there. Is it running, and is this its address?\nbttf:  "
+                     : "The browser's machine did not answer:", host);
     alarm(0);
     return fd;
+}
+
+static int dial(void)
+{
+    return dial_port(port);
 }
 
 /* Read one line within the time, without its end. Return 0 on failure. "s" is NULL before the encrypted part. */
@@ -765,7 +899,7 @@ static void read_greeting(Secure *s, int fd, char *nonce)
         fail("This is not the browser's settings port:", host);
 }
 
-/* Start the encrypted connection, and say what it is for: 's' for the settings, 'v' for the picture, 0 to get the key. */
+/* Start the encrypted connection, and say what it is for: 's' for the settings, 'v' for the picture, 'f' for files, 0 to get the key. */
 static Secure *start_secure(int fd, char target)
 {
     char nonce[40];
@@ -781,6 +915,10 @@ static Secure *start_secure(int fd, char target)
     }
     alarm(CONNECT_SECONDS);
     s = secure_connect(fd, key, bytes, &why);
+    if (!s && why == SECURE_KEY && pairing) {
+        failed = NEEDS_KEY;
+        fail("This is not the server's key.", NULL);
+    }
     if (!s && why == SECURE_KEY)
         fail("The server refused:", "The key or the message was not accepted.");
     if (!s && why == SECURE_NO_RANDOM)
@@ -797,12 +935,23 @@ static Secure *start_secure(int fd, char target)
  */
 static void get_key(void)
 {
-    char line[LINE], text[LINE + 8];
+    char line[LINE], text[2 * LINE];
     int fd = dial(), i, n;
     Secure *s = start_secure(fd, 0);
 
     if (!read_line(s, fd, line, sizeof line, CONNECT_SECONDS))
         fail("The connection broke while getting the key from", host);
+    if (!strncmp(line, "NO ", 3))
+        failed = NEEDS_KEY;
+    if (!strcmp(line, "NO late") && pairing)
+        fail("This server no longer gives its key by itself. Type the key here.\n"
+             "bttf:   Or run this on the server's PC or Mac, and connect again:\n"
+             "bttf:   sh bttf-server.sh pair", NULL);
+    if (!strcmp(line, "NO paired") && pairing)
+        fail("Another computer already has this server's key. If it is yours,\n"
+             "bttf:   type the key here. Or run this on the server's PC or Mac, and connect again:\n"
+             "bttf:   sh bttf-server.sh pair\n"
+             "bttf:   If you don't know that computer, make a new key: run it with remove, then with start.", NULL);
     if (!strcmp(line, "NO late"))
         fail("The time to get this server's key by itself is over.\n"
              "bttf:   On the server's PC or Mac, run this and try again:\n"
@@ -818,8 +967,11 @@ static void get_key(void)
         ;
     if (strncmp(line, "KEY ", 4) || n < 5 || i < n || n - 4 >= (int)sizeof key)
         fail("The server sent no usable key:", host);
-    sprintf(text, "Key: %s\n", line + 4);
-    save(text, 1);
+    if (pairing)
+        sprintf(text, "Host: %s\nPort: %d\nKey: %s\n", host, port, line + 4);
+    else
+        sprintf(text, "Key: %s\n", line + 4);
+    save(text, !pairing);
     strcpy(key, line + 4);
     alarm(CONNECT_SECONDS);
     if (secure_write(s, fd, "y", 1) != 1)
@@ -877,6 +1029,51 @@ static int run_as_viewer(int argc, char **argv)
     return viewer_main(argc, argv);
 }
 
+/* Tell the window what the server can do, from "OK WIDTHxHEIGHT VERSION FEATURE=1 ...". One like 0.6.0 says only the size. */
+static void tell_about(const char *answer)
+{
+    char text[LINE + 300];
+    const char *p = strchr(answer + 3, ' ');
+    int i;
+
+    sprintf(text, "about: %s %d %.150s\n", host, port, p && p[1] ? p + 1 : "older");
+    for (i = 0; text[i + 1]; i++)
+        if (text[i] < ' ' || text[i] > '~')
+            text[i] = '?';
+    write(1, text, strlen(text));
+}
+
+/*
+ * What the server says is still there after a session whose files belong on this SGI: "NAME=FILES/BYTES ...". What the
+ * settings keep there is no mistake: the cache, and the data of sessions that don't use this SGI's.
+ */
+static void tell_leftovers(const char *answer)
+{
+    static const struct { const char *name, *text; int gone; } what[] = {
+        {"downloads=", "Downloads", 1}, {"browser=", "Browser data", 1}, {"temporary=", "Temporary files", 1},
+        {"cache=", "Cache", 0}, {"own=", "Server's own browser data", 0}
+    };
+    const char *p;
+    unsigned long count;
+    double bytes;
+    int i, gone, left = 0;
+
+    if (!strchr(answer, '='))
+        return;                         /* an older server */
+    fprintf(stderr, "bttf: Left on the server after this session:\n");
+    for (i = 0; i < (int)(sizeof what / sizeof what[0]); i++)
+        if ((p = strstr(answer, what[i].name)) && sscanf(p + strlen(what[i].name), "%lu/%lf", &count, &bytes) == 2) {
+            gone = what[i].gone || (!strcmp(what[i].name, "cache=") && !keep_cache);
+            if (!count)
+                fprintf(stderr, "bttf:   %-27snothing\n", what[i].text);
+            else
+                fprintf(stderr, "bttf:   %-27s%lu files, %.1f MB, %s\n", what[i].text, count, bytes / 1048576,
+                        gone ? "SHOULD BE GONE" : "kept, as set");
+            left |= count && gone;
+        }
+    fprintf(stderr, left ? "bttf: Some of it should have been deleted.\n" : "bttf: Everything that should be gone is gone.\n");
+}
+
 static void send_settings(const char *body, char *password)
 {
     static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -904,6 +1101,10 @@ static void send_settings(const char *body, char *password)
                 line[i] = '?';
         fail("The server refused:", strncmp(line, "NO ", 3) ? "unknown answer" : line + 3);
     }
+    if (!strncmp(body, "About: ", 7))   /* not when closing or updating */
+        tell_about(line);
+    if (!strncmp(body, "Close: ", 7))
+        tell_leftovers(line);
     close(fd);
     secure_free(s);
 
@@ -916,13 +1117,620 @@ static void send_settings(const char *body, char *password)
     password[8] = 0;
 }
 
+/* ---- the connection for files ---- */
+
+static int files_fd, files_parent;      /* the second one ends when the program that started us does */
+static volatile int files_stop = 0;
+static time_t files_until = 0;          /* the window has gone, and the server may still send the browser's data */
+
+static void stop_files(int sig)
+{
+    (void)sig;
+    files_stop = 1;
+}
+
+/* Like read(), but it also ends when the window has gone, or the server has said nothing for too long. */
+static int files_get(char *out, int n)
+{
+    struct timeval most;
+    fd_set set;
+    int got;
+
+    for (;;) {
+        if (!secure_waiting(secure)) {
+            FD_ZERO(&set);
+            FD_SET(files_fd, &set);
+            if (!files_until)
+                FD_SET(files_parent, &set);
+            most.tv_sec = files_until ? files_until - time(NULL) : SILENT_SECONDS;
+            most.tv_usec = 0;
+            if (most.tv_sec < 0)
+                return 0;
+            got = select((files_fd > files_parent ? files_fd : files_parent) + 1, &set, NULL, NULL, &most);
+            if (files_stop)
+                return 0;
+            if (got > 0 && !files_until && FD_ISSET(files_parent, &set)) {
+                if (strcmp(browser_data, "sgi"))
+                    return 0;
+                /* The server ends this connection once everything is here. Until then, don't hold up the window,
+                 * which waits for the end of what we print. */
+                files_until = time(NULL) + CLOSING_SECONDS;
+                got = open("/dev/null", O_WRONLY);
+                dup2(got, 1);
+                dup2(got, 2);
+                close(got);
+                continue;
+            }
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got <= 0)
+                return -1;
+        }
+        got = secure_read(secure, files_fd, out, n);
+        if (got >= 0 || (errno != EINTR && errno != EAGAIN) || files_stop)
+            return got;
+    }
+}
+
+static int files_put(const char *data, int n)
+{
+    return secure_write(secure, files_fd, data, n);
+}
+
+/* The window reads these lines: see window.c. In one write, as the viewer has the same pipe. */
+static void files_progress(const char *name, unsigned int have, unsigned int total, int state)
+{
+    char line[LINE];
+
+    sprintf(line, "download: %d %u %u %.300s\n", state, have, total, name);
+    write(1, line, strlen(line));
+}
+
+/* The name that a download has got, if one like it was there already. The news that it is saved comes next. */
+static void files_placed(const char *path)
+{
+    char line[LINE];
+
+    sprintf(line, "download: as %.300s\n", strrchr(path, '/') + 1);
+    write(1, line, strlen(line));
+}
+
+/* Delete a file, or a folder and all in it. Links are only deleted themselves. */
+static void delete_all(const char *path)
+{
+    char inside[PATHLEN];
+    struct dirent *e;
+    struct stat st;
+    DIR *d;
+
+    if (lstat(path, &st) < 0)
+        return;
+    if (!S_ISDIR(st.st_mode)) {
+        unlink(path);
+        return;
+    }
+    if ((d = opendir(path))) {
+        while ((e = readdir(d)))
+            if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..") && strlen(path) + strlen(e->d_name) + 2 <= PATHLEN) {
+                sprintf(inside, "%s/%s", path, e->d_name);
+                delete_all(inside);
+            }
+        closedir(d);
+    }
+    rmdir(path);
+}
+
+/* Copy a folder of the browser's data. Returns 0 if something could not be copied. */
+static int copy_all(const char *from, const char *to)
+{
+    char a[PATHLEN], b[PATHLEN], piece[8192];
+    struct dirent *e;
+    struct stat st;
+    int in, out, n = 0, good = 1;
+    DIR *d;
+
+    if (mkdir(to, 0700) < 0 || !(d = opendir(from)))
+        return 0;
+    while (good && (e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+            continue;
+        if (strlen(from) + strlen(e->d_name) + 2 > PATHLEN || strlen(to) + strlen(e->d_name) + 2 > PATHLEN) {
+            good = 0;
+            break;
+        }
+        sprintf(a, "%s/%s", from, e->d_name);
+        sprintf(b, "%s/%s", to, e->d_name);
+        if (lstat(a, &st) < 0)
+            good = 0;
+        else if (S_ISDIR(st.st_mode))
+            good = copy_all(a, b);
+        else if (S_ISREG(st.st_mode)) {
+            in = open(a, O_RDONLY);
+            out = open(b, O_WRONLY | O_CREAT | O_EXCL, 0600);
+            while (in >= 0 && out >= 0 && (n = read(in, piece, sizeof piece)) > 0)
+                if (write(out, piece, n) != n) {
+                    n = -1;
+                    break;
+                }
+            if (in < 0 || out < 0 || n < 0)
+                good = 0;
+            if (in >= 0)
+                close(in);
+            if (out >= 0 && close(out) < 0)
+                good = 0;
+        }
+    }
+    closedir(d);
+    return good;
+}
+
+/* The browser has closed, and its data here is complete. Keep a second copy, for a file that gets damaged. */
+static int keep_good_copy(void)
+{
+    char from[PATHLEN], new_one[PATHLEN], old[PATHLEN], to[PATHLEN];
+
+    sprintf(from, "%s/" FOLDER "/browser/chromium", home);
+    sprintf(new_one, "%s/" FOLDER "/browser/chromium.new", home);
+    sprintf(old, "%s/" FOLDER "/browser/chromium.old", home);
+    sprintf(to, "%s/" FOLDER "/browser/chromium.good", home);
+    delete_all(new_one);
+    if (!copy_all(from, new_one)) {
+        delete_all(new_one);
+        return 0;
+    }
+    delete_all(old);
+    rename(to, old);
+    if (rename(new_one, to) < 0)
+        return 0;
+    delete_all(old);
+    return 1;
+}
+
+/* A folder that only the user can open, below ~/.bttf. */
+static void private_folder(char *path, const char *name)
+{
+    struct stat st;
+
+    sprintf(path, "%s/" FOLDER "%s", home, name);
+    if (mkdir(path, 0700) < 0 && errno != EEXIST)
+        fail("Cannot make the folder", path);
+    if (stat(path, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || chmod(path, 0700) < 0)
+        fail("Cannot use the folder", path);
+}
+
+/*
+ * Make ~/.bttf, and the first time copy the settings of 0.6.0 and older there. Their own file stays as it is, for
+ * those versions. The copy can be read by whoever could read the old one, so that the user still hears about that.
+ */
+static void find_settings(void)
+{
+    char path[PATHLEN + 32], old[PATHLEN + 32], fresh[PATHLEN + 64], piece[1024];
+    struct stat st;
+    int in, out, n = 0, good;
+
+    private_folder(path, "");
+    config_path(path);
+    if (!access(path, F_OK))
+        return;
+    sprintf(old, "%s/" OLD_CONFIG, home);
+    if ((in = open(old, O_RDONLY)) < 0)
+        return;
+    if (fstat(in, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+        close(in);
+        return;
+    }
+    sprintf(fresh, "%s.%ld", path, (long)getpid());
+    unlink(fresh);
+    if ((out = open(fresh, O_WRONLY | O_CREAT | O_EXCL, 0600)) < 0)
+        fail("Cannot write", fresh);
+    sprintf(piece, "Spec: %d\n", SPEC);
+    n = strlen(piece);
+    if (write(out, piece, n) == n)
+        while ((n = read(in, piece, sizeof piece)) > 0 && write(out, piece, n) == n)
+            ;
+    good = !n && !fsync(out) && !fchmod(out, st.st_mode & 0777);
+    close(in);
+    if (close(out) || !good || rename(fresh, path) < 0) {
+        unlink(fresh);
+        fail("Cannot write", path);
+    }
+}
+
+/* The folder for downloads, made if need be. */
+static void find_download_folder(char *folder)
+{
+    struct stat st;
+
+    if (download_folder[0] == '/')
+        copy(folder, PATHLEN, download_folder);
+    else
+        sprintf(folder, "%s/Downloads", home);
+    if (stat(folder, &st) < 0 && mkdir(folder, 0777) < 0)
+        fail("Cannot make the folder for downloads:", folder);
+    if (stat(folder, &st) < 0 || !S_ISDIR(st.st_mode) || access(folder, W_OK | X_OK))
+        fail("Cannot save in the folder for downloads:", folder);
+}
+
+/*
+ * Connect for files, in a process of its own, before the browser opens. Returns 1 when it is ready. If it can't,
+ * it has said why, and the browser opens without it.
+ */
+static int start_files(const char *launch)
+{
+    char *replaces = getenv("BTTF_REPLACES");
+    char folder[PATHLEN], data[PATHLEN], good[PATHLEN], body[200], message[300], nonce[40], line[LINE], done = 0;
+    int ready[2], life[2], i, count = 0;
+    unsigned char sum[32];
+    struct sigaction act;
+    FilesUser user;
+    Folder folders[3];
+    pid_t pid;
+
+    if (pipe(ready) < 0 || pipe(life) < 0 || (pid = fork()) < 0)
+        return 0;
+    if (pid) {
+        close(ready[1]);
+        close(life[0]);
+        fcntl(life[1], F_SETFD, 1);     /* it stays open until we end */
+        while ((i = read(ready[0], &done, 1)) < 0 && errno == EINTR)
+            ;
+        close(ready[0]);
+        if (i != 1)
+            close(life[1]);
+        return i == 1;
+    }
+    nice(5);                            /* decryption fills a slow processor, and the picture comes first */
+    setpgid(0, 0);                      /* the window ends us with a signal to all, and we have to clean up first */
+    close(ready[0]);
+    close(life[1]);
+    fcntl(life[0], F_SETFD, 1);
+    memset(folders, 0, sizeof folders);
+    if (!strcmp(downloads, "sgi")) {
+        find_download_folder(folder);
+        folders[count].name = "downloads";
+        folders[count].path = folder;
+        folders[count++].only_new = 1;
+    }
+    if (!strcmp(browser_data, "sgi")) {
+        private_folder(data, "");
+        private_folder(data, "/browser");
+        private_folder(good, "/browser/chromium.good");
+        private_folder(data, "/browser/chromium");
+        folders[count].name = "browser";
+        folders[count++].path = data;
+        folders[count].name = "good";
+        folders[count++].path = good;
+    }
+    files_fd = dial_port(port + 1);
+    files_parent = life[0];
+    secure = start_secure(files_fd, 'f');
+    read_greeting(secure, files_fd, nonce);
+    sprintf(body, "Launch: %s\n%s%s", launch, strcmp(browser_data, "sgi") ? "" : "BrowserData: sgi\n",
+            keep_cache ? "" : "KeepCache: no\n");
+    if (replaces && replaces[0] && strlen(replaces) <= 32)
+        sprintf(body + strlen(body), "Replaces: %s\n", replaces);
+    mac("files", nonce, body, sum);
+    for (i = 0; i < 32; i++)
+        sprintf(message + i * 2, "%02x", sum[i]);
+    sprintf(message + 64, " %d\n%s", (int)strlen(body), body);
+    if (secure_write(secure, files_fd, message, strlen(message)) < 0
+        || !read_line(secure, files_fd, line, sizeof line, CONNECT_SECONDS) || strcmp(line, "OK files"))
+        fail("The server refused the connection for files.", NULL);
+    if (!strcmp(downloads, "sgi")) {
+        write(1, "download: folder ", 17);
+        write(1, folder, strlen(folder));
+        write(1, "\n", 1);
+    }
+    write(ready[1], "y", 1);
+    close(ready[1]);
+    memset(&act, 0, sizeof act);
+    act.sa_handler = stop_files;
+    sigaction(SIGTERM, &act, NULL);
+    sigaction(SIGHUP, &act, NULL);
+    memset(&user, 0, sizeof user);
+    user.get = files_get;
+    user.put = files_put;
+    user.progress = files_progress;
+    user.placed = files_placed;
+    user.clean = keep_good_copy;
+    i = files_serve(&user, folders, count);
+    if (i < 0 && !files_stop)
+        write(1, "download: lost\n", 15);
+    _exit(0);
+    return 0;
+}
+
+/*
+ * Whether the server is there: 1 if it greets, 0 if nothing comes back, -1 if its machine says that it isn't running.
+ * This makes a connection of its own and ends it after the greeting, which the server doesn't mind. It looks nothing up,
+ * as the network may be gone.
+ */
+static int look_for_server(int number)
+{
+    struct timeval most;
+    fd_set set;
+    char word[10];
+    int fd = socket(AF_INET, SOCK_STREAM, 0), error = 0, n = 0, got, result = 0;
+#ifdef __sgi
+    int size = sizeof error;
+#else
+    socklen_t size = sizeof error;
+#endif
+
+    if (fd < 0)
+        return 1;                       /* our own trouble, not the server's */
+    server_at.sin_port = htons((unsigned short)number);
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    if (connect(fd, (struct sockaddr *)&server_at, sizeof server_at) < 0 && errno != EINPROGRESS) {
+        result = errno == ECONNREFUSED ? -1 : 0;
+        close(fd);
+        return result;
+    }
+    most.tv_sec = LOOK_WAIT;
+    most.tv_usec = 0;
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    if (select(fd + 1, NULL, &set, NULL, &most) > 0) {
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, (void *)&error, &size);
+        if (error)
+            result = error == ECONNREFUSED ? -1 : 0;
+        else
+            while (n < (int)sizeof word) {
+                most.tv_sec = LOOK_WAIT;
+                most.tv_usec = 0;
+                FD_ZERO(&set);
+                FD_SET(fd, &set);
+                if (select(fd + 1, &set, NULL, NULL, &most) <= 0)
+                    break;
+                if ((got = read(fd, word + n, sizeof word - n)) <= 0) {
+                    result = -1;        /* Docker answers for a container that is just stopping. */
+                    break;
+                }
+                n += got;
+            }
+    }
+    close(fd);
+    return n == (int)sizeof word && !memcmp(word, "WHISPERER ", 10) ? 1 : result;
+}
+
+/*
+ * The heartbeat: a process that sends a "." every second, a ping, and prints what comes back. That is "." too, or "e" when the
+ * server has ended the session. First come the seconds that the server has agreed to, as "p1 w60 ". It prints "n" if there is no session any more, "t" if another window has it, and "o"
+ * if the server knows no heartbeat. It ends when the connection does. Returns where to read, or -1.
+ */
+static pid_t heart = 0;
+
+static int start_heart(void)
+{
+    char nonce[40], body[120], message[260], line[LINE], news[64], *launch = getenv("BTTF_LAUNCH");
+    unsigned char sum[32];
+    struct timeval most;
+    fd_set set;
+    time_t sent = 0;
+    int out[2], fd, i, n, every = 1, patience = 0;
+    Secure *s;
+
+    if (!launch || strlen(launch) > 32 || pipe(out) < 0)
+        return -1;
+    if ((heart = fork()) != 0) {
+        close(out[1]);
+        if (heart > 0)
+            return out[0];
+        heart = 0;
+        close(out[0]);
+        return -1;
+    }
+    signal(SIGPIPE, SIG_DFL);           /* it also ends when nobody reads any more */
+    close(out[0]);
+    fd = open("/dev/null", O_WRONLY);   /* the window shows no trouble of this process */
+    dup2(fd, 1);
+    dup2(fd, 2);
+    fd = dial();
+    s = start_secure(fd, 's');
+    read_greeting(s, fd, nonce);
+    sprintf(body, "Heartbeat: %s\n", launch);
+    if (ping_wanted > 0)
+        sprintf(body + strlen(body), "Ping: %d\n", ping_wanted);
+    if (wait_wanted > 0)
+        sprintf(body + strlen(body), "Wait: %d\n", wait_wanted);
+    mac("heartbeat", nonce, body, sum);
+    for (i = 0; i < 32; i++)
+        sprintf(message + i * 2, "%02x", sum[i]);
+    sprintf(message + 64, " %d\n%s", (int)strlen(body), body);
+    if (secure_write(s, fd, message, strlen(message)) < 0 || !read_line(s, fd, line, sizeof line, READY_SECONDS))
+        _exit(1);
+    if (sscanf(line, "OK heartbeat %d %d", &every, &patience) != 2 || every < 1 || every > 60 || patience < 1) {
+        write(out[1], !strcmp(line, "NO taken") ? "t" : !strcmp(line, "NO closed") ? "n" : "o", 1);
+        _exit(0);
+    }
+    sprintf(line, "p%d w%d ", every, patience);
+    write(out[1], line, strlen(line));
+    for (;;) {
+        if (time(NULL) >= sent + every || time(NULL) < sent) {
+            sent = time(NULL);
+            if (secure_write(s, fd, ".", 1) != 1)
+                _exit(1);
+        }
+        if (!secure_waiting(s)) {
+            most.tv_sec = 0;
+            most.tv_usec = 500000;
+            FD_ZERO(&set);
+            FD_SET(fd, &set);
+            if (select(fd + 1, &set, NULL, NULL, &most) <= 0) {
+                if (getppid() == 1)
+                    _exit(0);
+                continue;
+            }
+        }
+        if ((n = secure_read(s, fd, news, sizeof news)) <= 0) {
+            if (n < 0 && (errno == EINTR || errno == EAGAIN))
+                continue;
+            _exit(0);
+        }
+        write(out[1], news, n);
+    }
+}
+
+static void end_heart(int from)
+{
+    if (from >= 0)
+        close(from);
+    if (heart > 0) {
+        kill(heart, SIGKILL);
+        waitpid(heart, (int *)0, 0);
+    }
+    heart = 0;
+}
+
+static int agreed_ping = 1, agreed_wait = 0;    /* seconds, see serve-client. A server without a heartbeat has no wait */
+
+static void say_server(const char *what, time_t since)
+{
+    if (since)
+        printf("server: %s %ld %d\n", what, (long)(time(NULL) - since), agreed_wait);
+    else
+        printf("server: %s\n", what);
+    fflush(stdout);
+}
+
+/* Let the window connect once more. */
+static void leave_for_new_start(pid_t child)
+{
+    say_server("back", 0);
+    end_heart(-1);
+    if (child > 0)
+        kill(child, SIGKILL);
+    exit(0);
+}
+
+/*
+ * Wait for the end of the viewer, and listen to the heartbeat meanwhile. The window shows what this says:
+ *     server: silent N W  nothing has come back for N seconds. The server waits for W in all, or 0 if it doesn't say
+ *     server: stopped N W the same, but its machine answers
+ *     server: still       it is there again, and the picture goes on
+ *     server: back        it is there again, and the window has to connect once more
+ * A server without a heartbeat is looked at every few seconds instead. Returns the viewer's status. "alive" ends when
+ * the viewer does.
+ */
+static int watch(pid_t child, int alive)
+{
+    struct timeval most;
+    fd_set set;
+    char news[64];
+    time_t now = time(NULL), started = now, good = now, looked = now, opened = now, ended = 0;
+    int from = start_heart(), beats = 0, over = 0, gone = 0, status = 0, running = 1, there, shown = 1, misses = 0, i, n, top, *number = NULL;
+
+    for (;;) {
+        FD_ZERO(&set);
+        top = -1;
+        if (running)
+            FD_SET(top = alive, &set);
+        if (from >= 0) {
+            FD_SET(from, &set);
+            if (from > top)
+                top = from;
+        }
+        most.tv_sec = 1;
+        most.tv_usec = 0;
+        if (select(top + 1, &set, NULL, NULL, &most) <= 0)
+            FD_ZERO(&set);
+        now = time(NULL);
+        if (from >= 0 && FD_ISSET(from, &set)) {
+            n = read(from, news, sizeof news);
+            for (i = 0; i < n; i++)
+                switch (news[i]) {
+                case 'p': *(number = &agreed_ping) = 0; break;
+                case 'w': *(number = &agreed_wait) = 0; break;
+                case ' ': number = NULL; break;
+                case '.': beats = 1; good = now; break;
+                case 'n': gone = beats; break;
+                case 'e':
+                case 't': over = 1; break;
+                default:
+                    if (number && news[i] >= '0' && news[i] <= '9' && *number < 100000)
+                        *number = *number * 10 + news[i] - '0';
+                }
+            if (n <= 0) {
+                end_heart(from);
+                from = -1;
+            }
+        }
+        if (running && FD_ISSET(alive, &set)) {
+            while (waitpid(child, &status, 0) < 0 && errno == EINTR)
+                ;
+            running = 0;
+            ended = now;
+            if (WIFEXITED(status) && WEXITSTATUS(status) && now - started < 10 && shown == 1)
+                break;                  /* it couldn't start */
+        }
+        if (over) {                     /* the browser was closed, or another window has it */
+            if (running && shown != 1)
+                kill(child, SIGKILL);   /* its connection may be dead */
+            if (!running)
+                break;
+            continue;
+        }
+        if (gone)
+            leave_for_new_start(running ? child : 0);
+        if (beats && from >= 0 && now - good < (agreed_ping > 2 ? 2 * agreed_ping + 1 : SILENT_BEATS)) {
+            if (shown != 1) {
+                if (!running || now - looked > GIVEN_UP_SECONDS)
+                    leave_for_new_start(running ? child : 0);
+                say_server("still", 0);
+                shown = 1;
+            }
+            if (!running && now - ended >= 3)
+                break;                  /* only the viewer has ended */
+            looked = now;               /* so "looked" is when it was last well */
+            misses = 0;
+            continue;
+        }
+        if (beats && shown == 1 && running) {
+            say_server("silent", good);
+            shown = 0;
+        }
+        if (!beats && running && shown == 1 && !misses && now - looked < LOOK_SECONDS)
+            continue;
+        if (from >= 0 && now - opened < CONNECT_SECONDS && good < opened)
+            continue;                   /* a new heartbeat needs a moment */
+        there = look_for_server(port);
+        now = time(NULL);
+        if (there == 1 && beats) {
+            if (!running)
+                leave_for_new_start(0);
+            end_heart(from);
+            from = start_heart();
+            opened = now + 1;           /* so that an old beat doesn't count for it */
+            continue;
+        }
+        if (there == 1) {
+            if (shown != 1 && (!running || now - looked > GIVEN_UP_SECONDS))
+                leave_for_new_start(running ? child : 0);
+            if (!running)
+                break;
+            if (shown != 1)
+                say_server("still", 0);
+            shown = 1;
+            misses = 0;
+            good = looked = now;
+            continue;
+        }
+        /* One miss may be a busy moment, unless the heartbeat or the viewer has ended too. */
+        if ((++misses > 1 || beats || !running) && there != shown) {
+            say_server(there ? "stopped" : "silent", good);
+            shown = there;
+        }
+    }
+    end_heart(from);
+    return status;
+}
+
 /* The key and the password go through a pipe, so that "ps" does not show them. */
 static void run_viewer(const char *path, const char *password)
 {
     char line[LINE];
-    int fd;
     char server[300], *argv[20];
-    int ends[2], n = 0, status;
+    int ends[2], alive[2], n = 0, status;
     pid_t child = 0;
     time_t started = time(NULL);
 
@@ -948,7 +1756,7 @@ static void run_viewer(const char *path, const char *password)
     argv[n++] = into;
     argv[n++] = server;
     argv[n] = NULL;
-    if (pipe(ends) < 0 || (child = fork()) < 0)
+    if (pipe(ends) < 0 || pipe(alive) < 0 || (child = fork()) < 0)
         fail("Cannot start the viewer:", strerror(errno));
     if (child == 0) {
         signal(SIGPIPE, SIG_DFL);
@@ -959,6 +1767,7 @@ static void run_viewer(const char *path, const char *password)
         dup2(ends[0], 0);
         close(ends[0]);
         close(ends[1]);
+        close(alive[0]);                /* and the viewer keeps the other end open as long as it runs */
         execv(path, argv);
         _exit(127);
     }
@@ -968,41 +1777,79 @@ static void run_viewer(const char *path, const char *password)
     write(ends[1], password, 8);
     write(ends[1], "\n", 1);
     close(ends[1]);
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR)
-        ;
+    close(alive[1]);
+    status = watch(child, alive[0]);
     /* Later on, it also ends with an error when its window is closed. */
     if (WIFEXITED(status) && WEXITSTATUS(status) && time(NULL) - started < 10)
         fail("The viewer stopped with an error. Run bttf in a shell to see it.", NULL);
-    /*
-     * If the browser was closed, the server still answers. If not, say so. A server that is stopping
-     * may still take connections, so wait for the greeting from inside.
-     */
-    fd = dial();
-    if (!read_line(start_secure(fd, 's'), fd, line, sizeof line, CONNECT_SECONDS))
-        fail("The server is gone:", host);
-    close(fd);
 }
 
-/* The first start: let the user fill in the settings, then go on. */
-static void first_setup(const char *path)
+/* Whether the user has to say which server to use. */
+static int no_server(void)
 {
-    char file[PATHLEN + 32], *args[3];
-    pid_t child;
+    char file[PATHLEN + 32], line[LINE], *v;
+    FILE *f;
+    int none = 1;
 
     config_path(file);
-    if (!access(file, F_OK) || !getenv("DISPLAY"))
+    if (!(f = fopen(file, "r")))
+        return errno == ENOENT;         /* or read_config() says what is wrong */
+    while (fgets(line, sizeof line, f))
+        if ((v = value_of(line)) && v[0] && !strcmp(line, "Host"))
+            none = 0;
+    fclose(f);
+    return none;
+}
+
+/*
+ * What the first window starts to connect: "bttf -pair HOST PORT", with the key on standard input, or an empty line to get
+ * it from the server. It saves all three once the server has accepted them, or says why not.
+ */
+static void pair(const char *where, const char *number)
+{
+    char lines[2 * LINE], nonce[40];
+    Secure *s;
+    int fd;
+
+    pairing = 1;
+    copy(host, sizeof host, where);
+    port = atoi(number);
+    if (!fgets(key, sizeof key, stdin))
+        key[0] = 0;
+    key[strcspn(key, "\n")] = 0;
+    if (!key[0]) {
+        get_key();
         return;
-    args[0] = "bttf-settings";
-    args[1] = "-settings";
-    args[2] = NULL;
+    }
+    fd = dial();
+    s = start_secure(fd, 's');
+    read_greeting(s, fd, nonce);
+    close(fd);
+    secure_free(s);
+    sprintf(lines, "Host: %s\nPort: %d\nKey: %s\n", host, port, key);
+    save(lines, 0);
+}
+
+/* The first start: ask for the server, connect to it and get its key, then go on. */
+static void first_setup(const char *path)
+{
+    char *args[4];
+    pid_t child;
+
+    if (!getenv("DISPLAY") || !no_server())
+        return;
+    args[0] = "bttf";
+    args[1] = "-first";
+    args[2] = (char *)path;
+    args[3] = NULL;
     if ((child = fork()) == 0) {
         execv(path, args);
         _exit(127);
     }
     while (child > 0 && waitpid(child, (int *)0, 0) < 0 && errno == EINTR)
         ;
-    if (access(file, F_OK))
-        exit(0);                /* closed without filling anything in */
+    if (no_server())
+        exit(0);                        /* closed without connecting */
 }
 
 int main(int argc, char **argv)
@@ -1010,7 +1857,7 @@ int main(int argc, char **argv)
     char body[BODY], geometry[64], password[9], self[PATHLEN], *args[7];
     struct sigaction act;
     struct passwd *pw;
-    char *h = getenv("HOME"), *place = NULL, *label = NULL, *launch;
+    char *h = getenv("HOME"), *place = NULL, *label = NULL, *launch, *replaces;
     int x, y;
     unsigned int wide, high;
 
@@ -1022,16 +1869,23 @@ int main(int argc, char **argv)
         sigaction(SIGALRM, &act, NULL);
         return run_as_viewer(argc - 1, argv + 1);
     }
-    if (argc > 1 && !strcmp(argv[1], "-settings")) {
-        argv[1] = "bttf-settings";
-        return settings_main(argc - 1, argv + 1);
-    }
-
     if (!h && (pw = getpwuid(getuid())))
         h = pw->pw_dir;
     if (!h || strlen(h) > PATHLEN - 300)
         fail("Cannot find your home folder.", NULL);
     strcpy(home, h);
+    /* The parts that the window starts find the settings there already. */
+    if (argc < 2 || (strcmp(argv[1], "-into") && strcmp(argv[1], "-close") && strcmp(argv[1], "-update")
+                     && strcmp(argv[1], "-colours"))) {
+        find_settings();
+        check_spec();
+    }
+    if (argc > 1 && !strcmp(argv[1], "-settings")) {
+        argv[1] = "bttf-settings";
+        return settings_main(argc - 1, argv + 1);
+    }
+    if (argc == 3 && !strcmp(argv[1], "-first"))
+        return first_main(argc, argv);
     /* No SA_RESTART, so that an alarm ends connect() and read(). */
     memset(&act, 0, sizeof act);
     act.sa_handler = ring;
@@ -1042,6 +1896,11 @@ int main(int argc, char **argv)
     body[0] = 0;
     if (argc == 3 && !strcmp(argv[1], "-setup")) {
         setup(argv[2]);
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "-pair")) {
+        check_sha();
+        pair(argv[2], argv[3]);
         return 0;
     }
     if (argc == 2 && !strcmp(argv[1], "-colours")) {
@@ -1063,7 +1922,8 @@ int main(int argc, char **argv)
         if (!key[0])
             return 0;                   /* it never opened */
         if (!strcmp(argv[1], "-close"))
-            sprintf(body, "Close: %s\n", argv[2]);
+            sprintf(body, "Close: %s\n%s", argv[2],
+                    !strcmp(downloads, "sgi") || !strcmp(browser_data, "sgi") ? "Check: yes\n" : "");
         else
             sprintf(body, "Update: %s\n%s", argv[2], enforced);
         send_settings(body, password);
@@ -1099,10 +1959,30 @@ int main(int argc, char **argv)
     if (!key[0])
         get_key();
     copy(size, sizeof size, argv[3]);
-    sprintf(body, "Size: %s\n%s%s", size, may_restart ? "" : "Restart: no\n",
+    sprintf(body, "About: yes\nSize: %s\n%s%s", size, may_restart ? "" : "Restart: no\n",
             name_bttf ? "" : "NameBTTF: no\n");
     if ((launch = getenv("BTTF_LAUNCH")) && strlen(launch) <= 32)
         sprintf(body + strlen(body), "Launch: %s\n", launch);
+    if ((replaces = getenv("BTTF_REPLACES")) && replaces[0] && strlen(replaces) <= 32)
+        sprintf(body + strlen(body), "Replaces: %s\n", replaces);
+    if (launch && (!strcmp(downloads, "sgi") || !strcmp(browser_data, "sgi"))) {
+        if (port < 65535 && start_files(launch)) {
+            if (!strcmp(downloads, "sgi"))
+                strcat(body, "Downloads: sgi\n");
+            if (!strcmp(browser_data, "sgi"))
+                strcat(body, "BrowserData: sgi\n");
+        } else if (!strcmp(browser_data, "sgi")) {
+            /*
+             * A server without the port for files, such as 0.6.0: the browser opens without them, and the window says
+             * where the user's data is. After any other trouble don't go on, as nobody expects the data there then.
+             */
+            close(dial());              /* notes the address, or says that nothing answers */
+            if (look_for_server(port) != 1 || (port < 65535 && look_for_server(port + 1) == 1))
+                fail("The browser's data on this SGI could not be used.", NULL);
+            write(1, "download: apart\n", 16);
+        } else
+            write(1, "download: off\n", 14);
+    }
     strcat(body, enforced);
     if (send_colours)
         add_colours(body);

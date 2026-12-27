@@ -57,7 +57,7 @@ create() {
 	docker run -d --name "$name" --user root --init --restart unless-stopped --shm-size 1g \
 		--memory "$memory" --memory-swap "$memory" \
 		--security-opt seccomp="$profile" --security-opt no-new-privileges \
-		-p "${1:+$1:}5902:5902" -v "$volume:/var/lib/bttf-server" \
+		-p "${1:+$1:}5902:5902" -p "${1:+$1:}5903:5903" -v "$volume:/var/lib/bttf-server" \
 		-e PAIR_MINUTES="${4:-10}" -v "$downloads:/home/browser/Downloads" "$image" >/dev/null || {
 		docker rm -f "$name" >/dev/null 2>&1 || true
 		die "The server could not start. If a port is in use, stop the other program, often a VNC server."; }

@@ -1,0 +1,6 @@
+{
+ "manifest_version": 3, "name": "Downloads", "version": "1",
+ "description": "Tells the server about downloads, and pauses them while the SGI catches up.",
+ "permissions": ["downloads", "downloads.ui", "nativeMessaging"],
+ "background": {"service_worker": "downloads.js"}
+}

@@ -8,7 +8,7 @@ This shows a current Chromium in a window on your SGI. It has two halves:
                   sends back your mouse and keyboard, and gives the browser
                   your own desktop's colours
 
-This is an early test version. Please expect problems, and report them.
+Few people have tried it yet. Please expect problems, and report them.
 
 
 READ THIS FIRST: NOBODY HAS AUDITED THE ENCRYPTION
@@ -101,11 +101,12 @@ Log in to the desktop as yourself, not as root, and open a shell.
 
         ./bttf
 
-    The first time, it opens the settings. Type the address from step 1,
-    click Apply, which saves it, and then close the window. If the 10
-    minutes are over, type the key too. To see it while you type, turn on
-    Show next to it. The settings and the key are in the file .bttf-client
-    in your home folder, which only you can read.
+    The first time, it asks which server to connect to. Type the address
+    from step 1 and click Connect. It gets the key by itself. If the 10
+    minutes are over, it asks for the key too. To see it while you type,
+    turn on Show next to it. The settings and the key are in the file
+    .bttf/bttf-client.conf in your home folder, which only you can read.
+    Settings of version 0.6.0 and older are copied there the first time.
 
  4. The browser can take half a minute to open. The black padlock at the
     bottom says that the picture is encrypted on its way from the server.
@@ -126,20 +127,21 @@ USING IT
     some tabs. Options > Memory Warning turns that off. A very large page
     can fill the memory before the message helps. Then the page is stopped.
   - Options > Browser Settings changes the address, the key, the window
-    size, the colours, restarts, JPEG for moving pictures, and whether
+    size, the theming, restarts, JPEG for moving pictures, and whether
     websites see BTTF in its User-Agent. Apply saves them. A new largest size
     takes effect right away, the rest the next time you open the browser.
   - Copy and paste works to and from other programs, with the middle mouse
     button or with Edit > Copy and Paste. Only text, no pictures.
   - File > Exit closes the browser with its window, and stops any download.
     The next start opens a fresh window. Cookies and logins stay.
-  - If the connection breaks, the browser keeps running. Open it again and
-    your pages are still there.
+  - If the connection breaks, the window says so, counts down, and connects
+    again by itself. After a minute without your SGI the server closes the
+    browser. The next start brings your tabs back.
   - A new colour scheme applies the next time you open the browser. If it is
     still running after a broken connection, and the menu font or the
     scrollbars changed, Chromium restarts first. Your tabs come back, but
-    text typed into a page may be lost. To turn that off, choose Apply at
-    Next Restart in the settings.
+    text typed into a page may be lost. To turn that off, check Delay
+    Browser Restart for Changes? in the settings.
   - The browser starts again by itself after the PC or Mac restarts.
   - If you want an icon, run ../icon/install-icon in a shell. It adds one
     called BTTF to the folder that you unpacked. Open that folder on the
@@ -195,6 +197,27 @@ too. Please include:
 Never send the key.
 
 
+FILES ON THE SGI (EXPERIMENTAL)
+-------------------------------
+
+Options > Browser Settings has these, and they are off at first:
+
+  - Enable Downloads Folder on SGI: downloads arrive in the folder
+    Downloads in your home folder, or in another one that you choose, while
+    the browser receives them.
+  - Keep Browser Data on This SGI: logins, bookmarks, history and open tabs
+    stay in the folder .bttf in your home folder. The server only borrows
+    them while the browser is open. It starts empty. If the connection
+    breaks, the browser closes, and the next start brings your tabs back.
+    What changed in the last half minute can be lost.
+  - Keep Cache on Server Between Sessions: goes with the one before, and is
+    on. Turn it off to leave nothing of yours on the server.
+
+Both need the server's second port, 5903. A server from before version 0.7
+does not have it. The browser then opens without them and says so: logins and
+downloads of that session stay on the server. Update the server to use them.
+
+
 KNOWN LIMITS
 ------------
 
@@ -203,7 +226,11 @@ KNOWN LIMITS
   - Video plays in full only on fast SGIs.
   - There is no WebGL, so many games and 3D maps do not work.
   - Files you download stay on the server, in /tmp/bttf-downloads unless
-    you chose another folder there.
+    you chose another folder there. An experimental setting sends them
+    to the folder Downloads in your home folder instead: see below.
+  - Websites can not upload files, and nothing can be printed.
+  - "Save as" is grey. Right-click a link, picture or page and choose
+    "Save ... to Downloads" instead. That also works on an open PDF.
   - There is one window. New windows and pop-ups open as tabs in it.
   - Signing in to Chromium and its password manager are turned off.
   - Tabs, the address box and some buttons stay rounded, not Motif-like.
@@ -253,9 +280,12 @@ REMOVING IT
 -----------
 
 If you added the icon, first run ../icon/install-icon -remove. Then delete
-the folder and the .tar file, and the saved settings and key:
+the folder and the .tar file, and the saved settings, the key
+and the browser's data, if you kept it on this SGI:
 
-    rm $HOME/.bttf-client
+    rm -r $HOME/.bttf
+
+The settings of version 0.6.0 and older are in $HOME/.bttf-client.
 
 On the PC or Mac, see the README there.
 

@@ -5,12 +5,36 @@
 set -eu
 # In a new profile, use the GTK theme and leave the title bar to the window
 # manager. An existing profile keeps its own choice.
-profile=$HOME/.config/chromium/Default
+# DATA is a folder with an SGI's browser data, and CACHE goes with it: see borrow-data.
+profile=${DATA:-$HOME/.config/chromium}/Default
 if [ ! -e "$profile/Preferences" ]; then
 	mkdir -p "$profile"
 	echo '{"extensions":{"theme":{"system_theme":1}},"browser":{"custom_chrome_frame":false}}' \
 		> "$profile/Preferences"
 fi
+case " $* " in *" --restore-last-session "*) export RESTORE=yes;; esac
+# Downloads go to the folder that send-files empties, or to the usual one. Chromium reads this when it starts.
+python3 - "$profile/Preferences" "${DOWNLOADS_TO:-}" <<'P' || echo "start-chromium: could not set the downloads folder" >&2
+import json, os, sys
+path, folder = sys.argv[1:]
+with open(path, encoding="utf-8") as f:
+    settings = json.load(f)
+changed = False
+for name in ("download", "savefile"):
+    part = settings.setdefault(name, {})
+    if folder and part.get("default_directory") != folder:
+        part["default_directory"], changed = folder, True
+    elif not folder and "default_directory" in part:
+        del part["default_directory"]
+        changed = True
+# After a crash, Chromium asks whether to bring the tabs back. serve-client has decided that.
+if (os.environ.get("DATA") or os.environ.get("RESTORE")) and settings.get("profile", {}).get("exit_type", "Normal") != "Normal":
+    settings["profile"]["exit_type"], changed = "Normal", True
+if changed:
+    with open(path + ".new", "w", encoding="utf-8") as f:
+        json.dump(settings, f)
+    os.replace(path + ".new", path)
+P
 # irix-theme's font shows the menu font for this language; see regular_for_pages there.
 # LC_ALL would win over LC_CTYPE, so hand its value to every other category.
 others="LC_ADDRESS LC_COLLATE LC_IDENTIFICATION LC_MEASUREMENT LC_MESSAGES LC_MONETARY
@@ -31,7 +55,10 @@ if [ "${NAME_BTTF:-yes}" != no ]; then
 	[ -z "$major" ] || set -- --user-agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko)\
  Chrome/$major.0.0.0 Safari/537.36 BTTF${BTTF_VERSION:+/$BTTF_VERSION}" "$@"
 fi
+# Chromium would keep an ID for crash reports in its usual folder, also with its data elsewhere.
+[ -z "${DATA:-}" ] || export BREAKPAD_DUMP_LOCATION="$DATA/Crash Reports"
+[ -z "${DATA:-}" ] || set -- --user-data-dir="$DATA" --disk-cache-dir="$CACHE" "$@"
 exec chromium --no-first-run --no-default-browser-check --password-store=basic \
 	--disable-gpu --start-maximized \
-	--load-extension="$HOME/.config/irix-look/scrollbars,/usr/local/share/one-window,/usr/local/share/open-sites" \
+	--load-extension="$HOME/.config/irix-look/scrollbars,/usr/local/share/one-window,/usr/local/share/saving,/usr/local/share/open-sites${DOWNLOADS_TO:+,/usr/local/share/downloads}" \
 	--disable-features=DisableLoadExtensionCommandLineSwitch "$@"

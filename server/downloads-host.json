@@ -1,0 +1,4 @@
+{
+ "name": "bttf.downloads", "description": "Downloads on the SGI", "path": "/usr/local/bin/send-files", "type": "stdio",
+ "allowed_origins": ["chrome-extension://cfnfohdfccnpinclmjfeniicnfcniegn/"]
+}

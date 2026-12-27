@@ -1,0 +1,8 @@
+{
+ "manifest_version": 3, "name": "Save to Downloads", "version": "1",
+ "description": "Saves links, pictures and pages in the Downloads folder. Chromium's own dialogs show the server's files, so they are off.",
+ "permissions": ["contextMenus", "downloads"],
+ "background": {"service_worker": "saving.js"},
+ "content_scripts": [{"matches": ["<all_urls>"], "match_about_blank": true, "all_frames": true,
+  "run_at": "document_start", "world": "MAIN", "js": ["no-pickers.js"]}]
+}

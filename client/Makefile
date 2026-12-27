@@ -9,13 +9,16 @@ CFLAGS = -n32 -mips3 -O1 -I$(SECURE)
 VIEWER = viewer
 SECURE = ../server/secure
 LIBS = $(VIEWER)/lib/libviewer.a $(VIEWER)/lib/libjpeg4.a $(VIEWER)/lib/libz.a
-OBJECTS = bttf-client.o window.o settings.o sites.o
+OBJECTS = bttf-client.o files.o window.o settings.o sites.o downloads.o
 CRYPTO = $(SECURE)/secure.o $(SECURE)/cipher.o $(SECURE)/monocypher.o
 
 bttf: $(OBJECTS) $(CRYPTO) $(LIBS)
 	$(CC) $(CFLAGS) -o bttf $(OBJECTS) $(CRYPTO) $(LIBS) -lXm -lXmu -lXt -lXext -lX11 -lm
 
 window.o sites.o: sites.h
+bttf-client.o files.o window.o downloads.o: files.h
+window.o downloads.o: downloads.h
+bttf-client.o window.o settings.o: config.h
 
 clean:
 	rm -f bttf $(OBJECTS)
