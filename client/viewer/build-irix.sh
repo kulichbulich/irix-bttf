@@ -26,7 +26,13 @@ fi
 if test ! -f lib/libjpeg4.a; then
  cp -r dep/jpeg-6b dep/jpeg4
  (cd dep/jpeg4; rm -f *.o; sed -e 's/^#define RGB_RED.*/#define RGB_RED 3/' -e 's/^#define RGB_GREEN.*/#define RGB_GREEN 2/' -e 's/^#define RGB_BLUE.*/#define RGB_BLUE 1/' -e '/^#define QUANT_2PASS_SUPPORTED/d' -e 's/^#define RGB_PIXELSIZE.*/#define RGB_PIXELSIZE 4/' jmorecfg.h > m && mv m jmorecfg.h; grep '^#define RGB_' jmorecfg.h
- for f in jcomapi jutils jerror jmemmgr jmemnobs jdapimin jdapistd jdtrans jdatasrc jdmaster jdinput jdmarker jdhuff jdphuff jdmainct jdcoefct jdpostct jddctmgr jidctfst jidctflt jidctint jidctred jdsample jdcolor jquant1 jdmerge jdswar; do cc $F -c $f.c; done
+ for f in jcomapi jutils jerror jmemmgr jmemnobs jdapimin jdapistd jdtrans jdatasrc jdmaster jdinput jdmarker jdhuff jdphuff jdmainct jdcoefct jdpostct jddctmgr jidctfst jidctflt jidctint jidctred jdsample jdcolor jquant1 jdmerge; do cc $F -c $f.c; done
+ # jdswar.c takes its operations from pseudo_simd.h. MIPSpro leaves some of them as calls unless it is told, and then
+ # video decodes five times slower. In a -32 build the file does nothing.
+ case "$ABI" in -32*) cc $F -c jdswar.c;;
+  *) cc $F -INLINE:must=psimd_times,psimd_fraction_down,psimd_fraction_up,psimd_full8,psimd_load_first_up -c jdswar.c
+     if nm -B jdswar.o | grep ' t psimd_' > /dev/null; then echo "jdswar.c: functions of pseudo_simd.h were left as calls"; exit 1; fi;;
+ esac
  ar rc $T/lib/libjpeg4.a *.o)
 fi
 (cd tuned/libvncauth; cc $F2 -I. -I../include -c vncauth.c d3des.c
