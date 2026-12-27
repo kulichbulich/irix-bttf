@@ -39,12 +39,25 @@ typedef union { JCOEF c[DCTSIZE2]; v4 v[DCTSIZE2 / 4]; } coef_block;
 
 typedef struct { v4 r, g, b; } offsets;		/* what the colour adds to the brightness of four pixels */
 
+#define LOOK 10					/* bits that the tables look at */
+
+/* For the next LOOK bits: value << 8 | run << 4 | bits to drop, if the code and the bits of its value are among
+   them and the value has at most 7 bits. 0 otherwise. Value 0 with a run below 15 is the end of a block. */
 typedef struct {
-  struct jpeg_entropy_decoder pub;		/* jpeg_fill_bit_buffer() uses its insufficient_data */
-  bitread_perm_state bits;
+  boolean valid;
+  UINT8 bits[17], huffval[256];			/* what it was made from */
+  int symbols;
+  INT32 maxcode[18], valoffset[17];		/* as in d_derived_tbl */
+  short fast[1 << LOOK];
+} tables;
+
+typedef struct {
+  struct jpeg_entropy_decoder pub;		/* its insufficient_data: the data ended too early */
+  v4 bits;					/* the next bits of the data, from the upper end down */
+  int left;					/* how many of them */
   int last_dc[3];
   unsigned int restarts_to_go;
-  d_derived_tbl *dc_table[3], *ac_table[3];
+  const tables *dc_table[3], *ac_table[3];
   short scale[3][DCTSIZE2];			/* the quantizers, with the factors of the inverse DCT */
   int used[6];					/* for each block, its coefficients' places (row * 8 + column) ORed */
   coef_block block[6];				/* four of brightness, then blue and red */
@@ -60,9 +73,10 @@ typedef struct {
   X(EVEN, 0x0000FFFF0000FFFFULL) X(ODD, 0xFFFF0000FFFF0000ULL) X(UPPER, 0xFFFFFFFF00000000ULL) \
   X(GREY, ALL4(128 << 5)) X(GREY_1, ALL4(128 << 5) - ALL4(0x8000)) X(GREY_2, ALL4(128 << 5) - 2 * ALL4(0x8000)) \
   X(OUTSIDE, ALL4(0xE000)) X(HIGH, ALL4(0xFF00)) X(LOW, ALL4(0x00FF)) X(ONE, ALL4(1)) X(TO_TOP, ALL4(0x6000)) \
-  X(D256, ALL4(256)) X(D106, UNBIAS(106)) X(D362, UNBIAS(362)) X(D473, UNBIAS(473)) X(D277, UNBIAS(277)) \
-  X(D669, UNBIAS(669)) X(D669N, UNBIAS(-669))
-#define UNBIAS(c) ((v4) ((1 << 23) - (c) * 32768) * 0x0000000100000001ULL)
+  X(D256, ALL4(256)) X(M106, ALL4(128 * 106)) X(M277, ALL4(0x8000) + ALL4(128 * 21)) \
+  X(M362, ALL4(0x8000) + ALL4(128 * 106)) X(M473, 2 * ALL4(0x8000) - ALL4(128 * 39)) \
+  X(M669, 3 * ALL4(0x8000) - ALL4(128 * 99)) \
+  X(L7, 0x7F7F7F7F7F7F7F7FULL) X(ONE8, 0x0101010101010101ULL) X(H1, 0x8080808080808080ULL)
 #define X(name, value) k##name,
 enum { CONSTANTS(X) k_count };
 #undef X
@@ -72,13 +86,155 @@ static const v4 values[] = { CONSTANTS(X) 0 };
 static const v4 *volatile constants = values;
 #define K(name) k[k##name]
 
-/* ---- Reading the coefficients, as in jdhuff.c ---- */
+/* ---- Reading the coefficients ---- */
+
+/* The eight bytes at p, the first one at the upper end */
+#if defined(__sgi) || defined(__MIPSEB__) || defined(__BIG_ENDIAN__)
+#ifdef __GNUC__
+typedef struct { v4 v; } __attribute__((packed, may_alias)) anywhere;
+#else
+#pragma pack(1)
+typedef struct { v4 v; } anywhere;
+#pragma pack(0)
+#endif
+#define EIGHT_BYTES(p) (((const anywhere *) (p))->v)
+#else				/* for tests on a PC */
+typedef struct { v4 v; } __attribute__((packed, may_alias)) anywhere;
+#define EIGHT_BYTES(p) __builtin_bswap64(((const anywhere *) (p))->v)
+#endif
+
+/* Not 0 if a byte of w is 0xFF: only then its lower seven bits + 1 reach the upper bit, and that bit is set. */
+#define HAS_FF(w) ((((w) & K(L7)) + K(ONE8)) & (w) & K(H1))
+
+static tables cache[2][NUM_HUFF_TBLS];	/* video brings the same tables with every picture */
+
+LOCAL(const tables *)
+get_tables (j_decompress_ptr cinfo, boolean dc, int number)
+{
+  JHUFF_TBL *source = NULL;
+  d_derived_tbl *d = NULL;
+  tables *t;
+  int p, l, i, code, rest;
+
+  if (number >= 0 && number < NUM_HUFF_TBLS)
+    source = dc ? cinfo->dc_huff_tbl_ptrs[number] : cinfo->ac_huff_tbl_ptrs[number];
+  if (source == NULL) {
+    jpeg_make_d_derived_tbl(cinfo, dc, number, &d);	/* reports the error */
+    return NULL;
+  }
+  t = &cache[dc ? 0 : 1][number];	/* only the symbols that have a code count: the rest of huffval is anything */
+  if (t->valid && memcmp(t->bits, source->bits, SIZEOF(t->bits)) == 0 &&
+      memcmp(t->huffval, source->huffval, t->symbols) == 0)
+    return t;
+
+  t->valid = FALSE;
+  jpeg_make_d_derived_tbl(cinfo, dc, number, &d);	/* checks the table too */
+  MEMCOPY(t->bits, source->bits, SIZEOF(t->bits));
+  MEMCOPY(t->huffval, source->huffval, SIZEOF(t->huffval));
+  MEMCOPY(t->maxcode, d->maxcode, SIZEOF(t->maxcode));
+  MEMCOPY(t->valoffset, d->valoffset, SIZEOF(t->valoffset));
+  MEMZERO(t->fast, SIZEOF(t->fast));
+  for (t->symbols = 0, l = 1; l <= 16; l++)
+    t->symbols += t->bits[l];
+  for (p = 0, code = 0, l = 1; l <= LOOK; l++, code <<= 1)
+    for (i = 0; i < t->bits[l]; i++, p++, code++) {
+      int symbol = t->huffval[p], size = dc ? symbol : symbol & 15, run = dc ? 0 : symbol >> 4;
+      if (l + size > LOOK || size > 7)
+	continue;
+      for (rest = 0; rest < 1 << (LOOK - l); rest++) {
+	int value = 0;
+	if (size) {
+	  value = rest >> (LOOK - l - size);
+	  if (value < 1 << (size - 1))
+	    value += 1 - (1 << size);
+	} else if (run != 15)
+	  run = 0;
+	t->fast[code << (LOOK - l) | rest] = (short) (value << 8 | run << 4 | (l + size));
+      }
+    }
+  t->valid = TRUE;
+  return t;
+}
+
+typedef struct {		/* where the reader is in the data */
+  v4 bits;
+  int left;
+  const JOCTET *next, *last;	/* last: from here on fewer than eight bytes are left, or NULL when no more may be taken */
+  size_t bytes;
+  const JOCTET *next_;	/* where `bytes` was counted */
+} place;
+
+/* Byte by byte, as jpeg_fill_bit_buffer() does it: near the end of the data, and where a byte is 0xFF. */
+LOCAL(void)
+fill_slowly (j_decompress_ptr cinfo, place *at)
+{
+  struct jpeg_source_mgr *src = cinfo->src;
+  const JOCTET *next = at->next;
+  size_t bytes = at->bytes;
+  v4 bits = at->bits;
+  int left = at->left, c;
+
+  if (left < 0) {		/* more bits were used than the data has; they were zero */
+    if (! cinfo->entropy->insufficient_data) {
+      WARNMS(cinfo, JWRN_HIT_MARKER);
+      cinfo->entropy->insufficient_data = TRUE;
+    }
+    left = 0;
+  }
+  if (cinfo->unread_marker == 0) {
+    while (left <= 56) {
+#define NEXT_BYTE \
+      if (bytes == 0) { \
+	if (! (*src->fill_input_buffer) (cinfo)) \
+	  ERREXIT(cinfo, JERR_CANT_SUSPEND); \
+	next = src->next_input_byte; bytes = src->bytes_in_buffer; \
+      } \
+      bytes--; c = GETJOCTET(*next++);
+      NEXT_BYTE
+      if (c == 0xFF) {
+	do {
+	  NEXT_BYTE
+	} while (c == 0xFF);
+	if (c == 0)
+	  c = 0xFF;
+	else {
+	  cinfo->unread_marker = c;
+	  break;
+	}
+      }
+      bits |= (v4) c << (56 - left);
+      left += 8;
+    }
+  }
+  at->bits = bits; at->left = left; at->next = next; at->bytes = bytes;
+  at->last = cinfo->unread_marker == 0 && bytes >= 8 ? next + (bytes - 8) : NULL;
+}
+
+/* A code that the table has no entry for, as jpeg_huff_decode() finds it: symbol << 8 | number of bits */
+LOCAL(int)
+long_code (j_decompress_ptr cinfo, const tables *t, v4 bits)
+{
+  int l = 1;
+  INT32 code = (INT32) (bits >> 63);
+
+  while (code > t->maxcode[l]) {
+    l++;
+    code = (INT32) (bits >> (64 - l));
+  }
+  if (l > 16) {
+    WARNMS(cinfo, JWRN_HUFF_BAD_CODE);
+    return l;
+  }
+  return t->huffval[(int) (code + t->valoffset[l])] << 8 | l;
+}
 
 LOCAL(void)
 restart (j_decompress_ptr cinfo, reader *r)
 {
-  cinfo->marker->discarded_bytes += r->bits.bits_left / 8;
-  r->bits.bits_left = 0;
+  if (r->left > 0)
+    cinfo->marker->discarded_bytes += r->left / 8;
+  r->bits = 0;
+  r->left = 0;
   if (! (*cinfo->marker->read_restart_marker) (cinfo))
     ERREXIT(cinfo, JERR_CANT_SUSPEND);
   r->last_dc[0] = r->last_dc[1] = r->last_dc[2] = 0;
@@ -87,12 +243,16 @@ restart (j_decompress_ptr cinfo, reader *r)
     r->pub.insufficient_data = FALSE;
 }
 
-/* The next six blocks, already multiplied by the quantizers. They have to be zero before. FALSE: out of data */
-LOCAL(boolean)
+/* The next six blocks, already multiplied by the quantizers. They have to be zero before. */
+LOCAL(void)
 read_blocks (j_decompress_ptr cinfo, reader *r)
 {
+  const v4 *k = constants;
+  register v4 bits, w;
+  register int left;
+  register const JOCTET *next, *last;
+  place at;
   int n;
-  BITREAD_STATE_VARS;
 
   if (cinfo->restart_interval) {
     if (r->restarts_to_go == 0)
@@ -102,72 +262,127 @@ read_blocks (j_decompress_ptr cinfo, reader *r)
   for (n = 0; n < 6; n++)
     r->used[n] = 0;
   if (r->pub.insufficient_data)
-    return TRUE;
+    return;
 
-  BITREAD_LOAD_STATE(cinfo, r->bits);
+  bits = r->bits; left = r->left;
+  next = cinfo->src->next_input_byte; at.bytes = cinfo->src->bytes_in_buffer;
+  last = cinfo->unread_marker == 0 && at.bytes >= 8 ? next + (at.bytes - 8) : NULL;
+
+/* At least 32 bits afterwards, unless the data end: the longest code and its value need that many. */
+#define FILL \
+  if (left < 32) { \
+    if (next <= last && (w = EIGHT_BYTES(next), !HAS_FF(w))) { \
+      bits |= w >> left; next += (63 - left) >> 3; left |= 56; \
+    } else { \
+      if (last != NULL) at.bytes -= next - at.next_; \
+      at.bits = bits; at.left = left; at.next = next; \
+      fill_slowly(cinfo, &at); \
+      bits = at.bits; left = at.left; next = at.next; last = at.last; at.next_ = next; \
+    } \
+  }
+#define DROP(n) bits <<= (n); left -= (n);
+
+  at.next_ = next;
   for (n = 0; n < 6; n++) {
     int ci = n < 4 ? 0 : n - 3, used = 0;
     JCOEF *block = r->block[n].c;
     const short *scale = r->scale[ci];
-    d_derived_tbl *dctbl = r->dc_table[ci], *actbl = r->ac_table[ci];
-    register int s, k, b;
+    const tables *dctbl = r->dc_table[ci], *actbl = r->ac_table[ci];
+    register int s, i, b, e;
 
-    HUFF_DECODE(s, br_state, dctbl, return FALSE, label1);
-    if (s) {
-      CHECK_BIT_BUFFER(br_state, s, return FALSE);
-      b = GET_BITS(s);
-      s = b < (1 << (s - 1)) ? b - (1 << s) + 1 : b;
+    FILL
+    e = dctbl->fast[bits >> (64 - LOOK)];
+    b = e & 15;
+    if (b) {
+      DROP(b)
+      s = e >> 8;
+    } else {
+      s = long_code(cinfo, dctbl, bits);
+      b = s & 255; s >>= 8;
+      DROP(b)
+      if (s) {
+	b = (int) (bits >> (64 - s));
+	DROP(s)
+	s = b < (1 << (s - 1)) ? b - (1 << s) + 1 : b;
+      }
     }
     s += r->last_dc[ci];
     r->last_dc[ci] = s;
     block[0] = (JCOEF) ((JCOEF) s * scale[0]);
 
-    for (k = 1; k < DCTSIZE2; k++) {
-      HUFF_DECODE(s, br_state, actbl, return FALSE, label2);
-      b = s >> 4;
-      s &= 15;
-      if (s) {
-	k += b;
-	CHECK_BIT_BUFFER(br_state, s, return FALSE);
-	b = GET_BITS(s);
-	s = b < (1 << (s - 1)) ? b - (1 << s) + 1 : b;
-	b = jpeg_natural_order[k];	/* has extra entries for a k that is too large */
-	used |= b;
-	block[b] = (JCOEF) (s * scale[b]);
+    for (i = 1; i < DCTSIZE2; i++) {
+      FILL
+      e = actbl->fast[bits >> (64 - LOOK)];
+      b = e & 15;
+      if (b) {
+	DROP(b)
+	s = e >> 8;
+	b = (e >> 4) & 15;
+	if (s == 0) {
+	  if (b != 15)
+	    break;		/* the end of the block */
+	  i += 15;
+	  continue;
+	}
+	i += b;
       } else {
-	if (b != 15)
-	  break;
-	k += 15;
+	s = long_code(cinfo, actbl, bits);
+	b = s & 255;
+	DROP(b)
+	s >>= 8;
+	b = s >> 4;
+	s &= 15;
+	if (s == 0) {
+	  if (b != 15)
+	    break;
+	  i += 15;
+	  continue;
+	}
+	i += b;
+	b = (int) (bits >> (64 - s));
+	DROP(s)
+	s = b < (1 << (s - 1)) ? b - (1 << s) + 1 : b;
       }
+      b = jpeg_natural_order[i];	/* has extra entries for an i that is too large */
+      used |= b;
+      block[b] = (JCOEF) (s * scale[b]);
     }
     r->used[n] = used;
   }
-  BITREAD_SAVE_STATE(cinfo, r->bits);
-  return TRUE;
+
+  if (last != NULL)
+    at.bytes -= next - at.next_;
+  if (left < 0 && ! r->pub.insufficient_data) {
+    WARNMS(cinfo, JWRN_HIT_MARKER);
+    r->pub.insufficient_data = TRUE;
+  }
+  r->bits = bits; r->left = left;
+  cinfo->src->next_input_byte = next; cinfo->src->bytes_in_buffer = at.bytes;
 }
 
 /* ---- The inverse DCT of jidctfst.c for four columns or rows at once ---- */
 
-/* r = x * c / 256, rounded down, for u = x + BIAS. The products need 24 bits, so two at a time. r has no BIAS. */
-#define SCALE(r, u, TIMES, C) \
-  { v4 e_ = (u) & K(EVEN), o_ = ((u) >> 16) & K(EVEN); \
-    e_ = TIMES(e_) + K(C); o_ = TIMES(o_) + K(C); \
-    r = (((e_ >> 8) & K(EVEN)) | (((o_ >> 8) & K(EVEN)) << 16)) - K(BIAS); }
+/*
+ * r = x * c / 256, rounded down, for u = x + BIAS; r has no BIAS.
+ * x is 256 * h + l with l from 0 to 255, so the result is h * c + l * c / 256. For a c below 256 both products fit into
+ * 16 bits, and the four numbers can stay in one register. The larger factors are taken apart first:
+ * 277 = 256 + 21, 362 = 256 + 106, 473 = 512 - 39, 669 = 768 - 99. What is subtracted has to be rounded up.
+ */
 #define X3(x) ((x) + ((x) << 1))
 #define X5(x) ((x) + ((x) << 2))
-#define X45(x) (X5(x) + (X5(x) << 3))
-#define X106(x) ((X45(x) + ((x) << 3)) << 1)
-#define X277(x) (((x) << 8) + (X5(x) << 2) + (x))
-#define X362(x) (((x) + (X45(x) << 2)) << 1)
-#define X473(x) (((x) << 9) - (X5(x) << 3) + (x))
-#define X669(x) ((X3(x) << 8) - (X3(x) << 5) - X3(x))
-#define X669N(x) (0 - X669(x))
-#define BY_106(r, u) SCALE(r, u, X106, D106)	/* 0.414213562 */
-#define BY_277(r, u) SCALE(r, u, X277, D277)	/* 1.082392200 */
-#define BY_362(r, u) SCALE(r, u, X362, D362)	/* 1.414213562 */
-#define BY_473(r, u) SCALE(r, u, X473, D473)	/* 1.847759065 */
-#define BY_669N(r, u) SCALE(r, u, X669N, D669N)	/* -2.613125930 */
-#define BY_669(r, u) SCALE(r, u, X669, D669)
+#define X21(x) (X5(x) + ((x) << 4))
+#define X39(x) ((X5(x) << 3) - (x))
+#define X99(x) (X3(x) + (X3(x) << 5))
+#define X106(x) ((X5(x) + (X5(x) << 3) + ((x) << 3)) << 1)
+#define PARTS(u) v4 h_ = ((u) >> 8) & K(LOW), l_ = (u) & K(LOW);		/* h has 128 added */
+#define DOWN(TIMES) (TIMES(h_) + ((TIMES(l_) >> 8) & K(LOW)))
+#define UP(TIMES) (TIMES(h_) + (((TIMES(l_) + K(LOW)) >> 8) & K(LOW)))
+#define BY_106(r, u) { PARTS(u) r = DOWN(X106) - K(M106); }			/* 0.414213562 */
+#define BY_277(r, u) { PARTS(u) r = DOWN(X21) + (u) - K(M277); }		/* 1.082392200 */
+#define BY_362(r, u) { PARTS(u) r = DOWN(X106) + (u) - K(M362); }		/* 1.414213562 */
+#define BY_473(r, u) { PARTS(u) r = ((u) << 1) - UP(X39) - K(M473); }		/* 1.847759065 */
+#define BY_669N(r, u) { PARTS(u) r = DOWN(X99) - X3(u) + K(M669); }		/* -2.613125930 */
+#define BY_669(r, u) { PARTS(u) r = X3(u) - UP(X99) - K(M669); }
 
 /*
  * o0..o7 = the inverse DCT of a0..a7, which have BIAS. IDCT2 and IDCT4 are for when the others are zero.
@@ -461,16 +676,15 @@ jpeg_read_picture (j_decompress_ptr cinfo, char *out, long bytes_per_line)
   for (ci = 0; ci < 3; ci++) {
     jpeg_component_info *c = cinfo->cur_comp_info[ci];
     JQUANT_TBL *quant = cinfo->quant_tbl_ptrs[c->quant_tbl_no];
-    jpeg_make_d_derived_tbl(cinfo, TRUE, c->dc_tbl_no, &r->dc_table[ci]);
-    jpeg_make_d_derived_tbl(cinfo, FALSE, c->ac_tbl_no, &r->ac_table[ci]);
+    r->dc_table[ci] = get_tables(cinfo, TRUE, c->dc_tbl_no);
+    r->ac_table[ci] = get_tables(cinfo, FALSE, c->ac_tbl_no);
     for (i = 0; i < DCTSIZE2; i++)
       r->scale[ci][i] = (short) (((INT32) quant->quantval[i] * factors[i] + (1 << 11)) >> 12);
   }
 
   for (y = 0; y < height; y += 16, out += 16 * bytes_per_line)
     for (x = 0; x < width; x += 16) {
-      if (!read_blocks(cinfo, r))
-	ERREXIT(cinfo, JERR_CANT_SUSPEND);
+      read_blocks(cinfo, r);
       if (x + 16 <= width && y + 16 <= height)
 	draw_16x16(r, out + x * 4, bytes_per_line);
       else {			/* the picture has only a part of it */
@@ -480,11 +694,20 @@ jpeg_read_picture (j_decompress_ptr cinfo, char *out, long bytes_per_line)
 	for (i = 0; i < h; i++)
 	  MEMCOPY(out + i * bytes_per_line + x * 4, part[i], w * 4);
       }
-      for (i = 0; i < 6; i++)
-	if (r->used[i])
-	  MEMZERO(&r->block[i], SIZEOF(coef_block));
-	else
-	  r->block[i].c[0] = 0;
+      for (i = 0; i < 6; i++) {		/* zero again what was written: the rows, as `used` tells */
+	v4 *v = r->block[i].v;
+	int used = r->used[i];
+	v[0] = 0; v[1] = 0;
+	if (used & 0x38) {
+	  v[2] = 0; v[3] = 0;
+	  if (used & 0x30) {
+	    v[4] = 0; v[5] = 0; v[6] = 0; v[7] = 0;
+	    if (used & 0x20) {
+	      v[8] = 0; v[9] = 0; v[10] = 0; v[11] = 0; v[12] = 0; v[13] = 0; v[14] = 0; v[15] = 0;
+	    }
+	  }
+	}
+      }
     }
   return TRUE;
 }
